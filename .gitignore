@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+.vite/
+
+# Local runtime & secrets
+.env
+data/local_dev.db
+data/staging/*.json
+data/staging/*.csv
+!data/staging/.gitkeep
+data/inbox/processed/
+*.log

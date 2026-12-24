@@ -1,0 +1,41 @@
+# Cricket Live Hub frontend
+
+Plain HTML, CSS and JavaScript. No build step.
+
+## Run
+    python -m http.server 5500
+Open http://localhost:5500. With `wsUrl: "auto"` (the default in `config.js`), the page uses the backend if it answers and falls back to a demo with made-up data if it does not.
+
+## Connect to FastAPI
+Set `wsUrl: "ws://localhost:8000/ws/scores"` in `config.js`.
+
+On connect, send one snapshot:
+
+    {"type":"snapshot",
+     "matches":[ <match> ],
+     "results":[{"date":"2026-10-20","team_a":"Pakistan","team_b":"England","venue":"Lahore","winner":"Pakistan"}]}
+
+After each processed batch, send:
+
+    {"type":"match","match": <match>}
+
+A `<match>`:
+
+    {"match_id":"abc","name":"Pakistan v England, T20","team_a":"Pakistan","team_b":"England",
+     "venue":"Lahore","status":"live","last_updated":"2026-12-24T07:20:00Z",
+     "max_overs":20,
+     "score_updates":[
+       {"innings":1,"batting":"England","legal_balls":98,"runs":142,"wickets":4,
+        "run_rate":8.69,"observed_at":"2026-12-24T07:20:00Z"}]}
+
+- `status` is `"live"` while in play, otherwise the result text.
+- `score_updates` may hold the full history or only new rows. Rows are merged on (innings, legal_balls).
+- Send the history in the snapshot, or the chart starts from the moment the page opened.
+- Timestamps need a timezone (`Z` or `+00:00`).
+
+## Optional fields
+- `batting`: who is batting (stored in `score_updates.batting`). Without it the page shows "Innings 1" or "Innings 2".
+- `max_overs`: the over limit (derived from `match_format` on the server). Without it required run rate is hidden.
+
+The target is taken as first-innings runs + 1. Send `target` on the match to override it
+(for example a rain-revised DLS target).

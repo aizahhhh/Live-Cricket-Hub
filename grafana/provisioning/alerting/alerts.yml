@@ -1,0 +1,94 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: CricketLiveHubAlerts
+    folder: Cricket Live Hub
+    interval: 15s
+    rules:
+      - uid: cricket_worker_down
+        title: WorkerDown
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: count(up{job="cricket-workers"} == 1) or vector(0)
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [4]
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 30s
+        annotations:
+          summary: Fewer than 4 worker containers are up
+        labels:
+          severity: critical
+
+      - uid: cricket_queue_backlog
+        title: QueueBacklog
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: max(rabbitmq_queue_messages_ready{queue="batches.raw"}) or max(cricket_hub_queue_depth) or vector(0)
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [5]
+        noDataState: OK
+        execErrState: Alerting
+        for: 30s
+        annotations:
+          summary: RabbitMQ batches.raw backlog exceeds 5 messages
+        labels:
+          severity: warning
+
+      - uid: cricket_dead_letter_growing
+        title: DeadLetterGrowing
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: max(rabbitmq_queue_messages{queue="batches.dlq"}) or max(cricket_hub_dlq_depth) or vector(0)
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Alerting
+        for: 15s
+        annotations:
+          summary: Dead-letter queue batches.dlq has unprocessed failed batches
+        labels:
+          severity: critical

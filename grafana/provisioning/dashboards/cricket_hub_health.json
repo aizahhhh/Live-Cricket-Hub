@@ -1,0 +1,148 @@
+{
+  "uid": "cricket-hub-health",
+  "title": "Cricket Live Hub — Pipeline & Worker Health",
+  "tags": ["cricket", "rabbitmq", "pipeline", "observability"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Workers Up",
+      "gridPos": { "h": 5, "w": 5, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "count(up{job=\"cricket-workers\"} == 1) or vector(0)", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "green", "value": 4 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Queue Depth (batches.raw)",
+      "gridPos": { "h": 5, "w": 5, "x": 5, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "max(rabbitmq_queue_messages_ready{queue=\"batches.raw\"}) or max(cricket_hub_queue_depth) or vector(0)", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 5 },
+              { "color": "red", "value": 15 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Batches Per Minute",
+      "gridPos": { "h": 5, "w": 5, "x": 10, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(cricket_hub_batches_processed_total{status=\"completed\"}[1m])) * 60 or vector(0)", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 1 } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Dead-Letter Count (batches.dlq)",
+      "gridPos": { "h": 5, "w": 5, "x": 15, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "max(rabbitmq_queue_messages{queue=\"batches.dlq\"}) or max(cricket_hub_dlq_depth) or vector(0)", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "gauge",
+      "title": "CricketData API Budget Used (100/day)",
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "max(cricket_hub_api_budget_used) or vector(0)", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 80 },
+              { "color": "red", "value": 100 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Queue Depth & Dead-Letter Queue Over Time",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "rabbitmq_queue_messages_ready{queue=\"batches.raw\"}", "legendFormat": "batches.raw ready", "refId": "A" },
+        { "expr": "rabbitmq_queue_messages_unacknowledged{queue=\"batches.raw\"}", "legendFormat": "batches.raw unacked", "refId": "B" },
+        { "expr": "rabbitmq_queue_messages{queue=\"batches.dlq\"}", "legendFormat": "batches.dlq", "refId": "C" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Worker Throughput & Idempotent Deduplication",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(cricket_hub_batches_processed_total{status=\"completed\"}[1m])) * 60", "legendFormat": "Batches/min", "refId": "A" },
+        { "expr": "sum(rate(cricket_hub_rows_inserted_total[1m])) * 60", "legendFormat": "Score rows inserted/min", "refId": "B" },
+        { "expr": "sum(rate(cricket_hub_rows_deduplicated_total[1m])) * 60", "legendFormat": "Duplicates skipped/min", "refId": "C" },
+        { "expr": "sum(rate(cricket_hub_rows_rejected_total[1m])) * 60", "legendFormat": "Rejected invalid rows/min", "refId": "D" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "alertlist",
+      "title": "Pipeline Alerts (WorkerDown, QueueBacklog, DeadLetterGrowing)",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 13 },
+      "options": {
+        "showOptions": "current",
+        "maxItems": 20,
+        "sortOrder": 1,
+        "stateFilter": { "firing": true, "pending": true, "normal": true }
+      }
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cricket Live Hub</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="floods" aria-hidden="true"><i></i><i></i></div>
+<header class="top wrap">
+  <a class="brand" href="#"><span class="ball" aria-hidden="true"></span>Cricket Live Hub</a>
+  <div class="conn">
+    <span id="conn" class="pill" role="status">Connecting</span>
+    <button id="nextBallBtn" class="btn btn-accent" hidden>Next ball</button>
+    <button id="burstBtn" class="btn" hidden>Burst 8</button>
+    <button id="replayBtn" class="btn" hidden>Replay</button>
+    <button id="pause" class="btn" hidden>Pause demo</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <p id="demoNote" class="note" hidden>Demo replay with made-up scores and results. It runs much faster than the 5-minute ingest cycle.</p>
+
+  <nav id="matches" class="matches" aria-label="Matches"></nav>
+
+  <p id="announce" class="sr" aria-live="polite"></p>
+  <section id="board" class="board glow">
+    <p class="empty">Waiting for the first match update.</p>
+  </section>
+
+  <div class="split">
+    <section class="panel glow">
+      <div class="panel-head"><h2>Run progress</h2><div id="legend" class="legend"></div></div>
+      <div id="chart" class="chart"></div>
+    </section>
+    <section class="panel glow">
+      <div class="panel-head"><h2>Alerts</h2></div>
+      <ol id="alerts" class="alerts"><li class="empty">Wickets and stalled matches appear here.</li></ol>
+    </section>
+  </div>
+
+  <section class="panel glow">
+    <div class="panel-head">
+      <h2>Past results</h2>
+      <input id="search" type="search" placeholder="Search team or venue" aria-label="Search past results">
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Date</th><th>Match</th><th>Venue</th><th>Winner</th></tr></thead>
+        <tbody id="results"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="journey">
+    <div class="journey-head">
+      <h2>How a score reaches this page</h2>
+      <span id="pipelineStats" class="journey-meta"></span>
+    </div>
+    <ol id="pipeline"></ol>
+    <p id="stageText" class="stage-text">Point at or tab to a stage to see what it does.</p>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Scores from CricketData API and SportScore. Past results from the CSV inbox. Live sports data by <a href="https://sportscore.com/" target="_blank" rel="noopener">Powered by SportScore</a>.</p>
+  <p>AI-239 Programming for AI, UET Lahore. Aiza Kashif and Umama Ume Amen.</p>
+</footer>
+
+<script src="config.js"></script>
+<script src="demo.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

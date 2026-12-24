@@ -1,0 +1,358 @@
+(() => {
+  const cfg = window.CLH_CONFIG || {};
+  const $ = id => document.getElementById(id);
+  const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const overs = b => `${Math.floor(b / 6)}.${b % 6}`;
+  const matches = new Map();
+  let results = [], selected = null, alerts = [], latestBatchId = null;
+
+  /* ---------- state ---------- */
+  // Same key as the database: (innings, legal_balls). A replayed batch changes nothing.
+  function merge(incoming) {
+    const old = matches.get(incoming.match_id);
+    const incomingScores = incoming.score_updates || incoming.history || [];
+    const byKey = new Map();
+    for (const u of [...(old?.score_updates || []), ...incomingScores])
+      byKey.set(`${u.innings}:${u.legal_balls}`, u);
+    const list = [...byKey.values()].sort((a, b) => a.innings - b.innings || a.legal_balls - b.legal_balls);
+    const seen = old ? new Set(old.score_updates.map(u => `${u.innings}:${u.legal_balls}`)) : null;
+    list.forEach((u, i) => {
+      const p = list[i - 1];
+      const before = p && p.innings === u.innings ? p.wickets : 0;
+      const isNew = seen ? !seen.has(`${u.innings}:${u.legal_balls}`) : i === list.length - 1;
+      if (isNew && (u.wickets > before || u.wicket_flag)) {
+        addAlert("wicket", incoming,
+          `Wicket. ${u.batting || "Innings " + u.innings} ${u.runs}/${u.wickets} after ${overs(u.legal_balls)} overs`, u.observed_at);
+      }
+    });
+    matches.set(incoming.match_id, { ...old, ...incoming, score_updates: list, stallSent: old?.stallSent });
+  }
+
+  function addAlert(kind, m, text, at) {
+    alerts.unshift({ kind, name: m.name, text, at: at || new Date().toISOString() });
+    alerts = alerts.slice(0, 30);
+  }
+
+  const stalled = m => m.is_stalled || m.status === "stalled" ||
+    (m.status === "live" && Date.now() - new Date(m.last_updated) > (cfg.stallMinutes || 10) * 60000);
+
+  function derive(m) {
+    const u = m.score_updates.at(-1);
+    if (!u) return null;
+    const d = { u, batting: u.batting || `Innings ${u.innings}` };
+    if (u.innings === 2) {
+      const firstInn = m.score_updates.filter(x => x.innings === 1).at(-1);
+      d.target = m.target ?? m.target_runs ?? (firstInn && firstInn.runs + 1);
+      if (d.target && m.max_overs) {
+        d.need = Math.max(0, d.target - u.runs);
+        d.left = Math.max(0, m.max_overs * 6 - u.legal_balls);
+        d.rrr = u.required_run_rate ?? (d.left && d.need ? d.need / d.left * 6 : null);
+      }
+    }
+    return d;
+  }
+
+  function checkStalls() {
+    for (const m of matches.values()) {
+      if (stalled(m) && !m.stallSent) {
+        const mins = Math.max(1, Math.round((Date.now() - new Date(m.last_updated)) / 60000));
+        addAlert("stall", m, `No update for ${mins} minutes`);
+        m.stallSent = true;
+      } else if (!stalled(m)) m.stallSent = false;
+    }
+  }
+
+  /* ---------- rendering ---------- */
+  function render() {
+    checkStalls();
+    if (!matches.has(selected)) {
+      const firstWithScore = [...matches.values()].find(m => m.score_updates.length > 0);
+      selected = firstWithScore ? firstWithScore.match_id : matches.keys().next().value;
+    }
+    renderMatches(); renderBoard(); renderChart(); renderAlerts();
+  }
+
+  const stateOf = m => stalled(m) ? ["stalled", "Stalled"] : m.status === "live" ? ["live", "Live"] : ["done", m.winner ? `${m.winner} won` : m.status];
+
+  function renderMatches() {
+    const nav = $("matches");
+    for (const m of matches.values()) {
+      if (!m.score_updates.length && m.status === "completed") continue;
+      let b = [...nav.children].find(x => x.dataset.id === String(m.match_id));
+      if (!b) {
+        b = document.createElement("button");
+        b.className = "match glow"; b.dataset.id = m.match_id;
+        b.onclick = () => { selected = m.match_id; hover = null; render(); };
+        nav.append(b);
+      }
+      const d = derive(m), [s, label] = stateOf(m);
+      b.setAttribute("aria-pressed", m.match_id === selected);
+      b.innerHTML = `<b>${esc(m.team_a)} v ${esc(m.team_b)}</b>
+        <span class="line"><span>${d ? `<span class="mini">${+d.u.runs}/${+d.u.wickets}</span> <span class="tag">${esc(d.batting)}</span>` : "–"}</span><span class="tag" data-s="${s}">${esc(label)}</span></span>`;
+    }
+  }
+
+  // Digits roll like an odometer. The strip is kept between updates so CSS can animate it.
+  function roll(el, value) {
+    const s = String(value);
+    if (el.children.length !== s.length)
+      el.innerHTML = [...s].map(() => `<span class="digit"><span>${[0,1,2,3,4,5,6,7,8,9].map(n => `<i>${n}</i>`).join("")}</span></span>`).join("");
+    [...s].forEach((c, i) => el.children[i].firstChild.style.transform = `translateY(${-c * 10}%)`);
+  }
+
+  // Only balls we saw one after another. With gaps in the history nothing is guessed.
+  function recentBalls(list, innings) {
+    const pts = [{ legal_balls: 0, runs: 0, wickets: 0 }, ...list.filter(u => u.innings === innings)];
+    const out = [];
+    for (let i = pts.length - 1; i > 0 && out.length < 12; i--) {
+      const u = pts[i], p = pts[i - 1];
+      if (u.legal_balls - p.legal_balls !== 1) break;
+      out.unshift({ out: u.wickets > p.wickets || u.wicket_flag, runs: u.runs - p.runs });
+    }
+    return out;
+  }
+
+  let boardFor = null;
+  function renderBoard() {
+    const m = matches.get(selected), box = $("board");
+    const d = m && derive(m);
+    if (!d) { boardFor = null; box.innerHTML = `<p class="empty">${m ? "No score yet for this match." : "Waiting for the first match update."}</p>`; return; }
+    const { u } = d, [state] = stateOf(m);
+    if (boardFor !== m.match_id) {
+      boardFor = m.match_id;
+      box.innerHTML = `<div class="board-top"><div><h1></h1><p data-f="venue"></p></div><p class="chip"></p></div>
+        <div class="stage"><div>
+          <p class="batting"></p>
+          <div class="score" role="img"><span data-f="runs" aria-hidden="true"></span><span class="slash">/</span><span data-f="wk" aria-hidden="true"></span></div>
+          <dl class="figures"></dl></div>
+          <div class="ring" hidden><svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="52"/><circle class="arc" cx="60" cy="60" r="52" pathLength="100"/></svg><p><b></b><span></span></p></div>
+        </div>
+        <p class="equation"></p><ol class="balls" aria-label="Latest balls"></ol>`;
+    }
+    const q = s => box.querySelector(s);
+    q("h1").textContent = m.name;
+    q('[data-f=venue]').textContent = m.venue;
+    q(".chip").dataset.s = state;
+    q(".chip").textContent = state === "stalled" ? "Stalled, showing last score" : state === "done" ? (m.winner ? `${m.winner} won` : "Finished")
+      : "Live, updated " + new Date(m.last_updated).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    q(".batting").textContent = d.batting;
+    q(".score").setAttribute("aria-label", `${u.runs} runs, ${u.wickets} wickets`);
+    roll(q('[data-f=runs]'), +u.runs); roll(q('[data-f=wk]'), +u.wickets);
+    const fig = (t, v) => `<div class="figure"><dt>${t}</dt><dd>${v}</dd></div>`;
+    q(".figures").innerHTML = fig("Overs", overs(u.legal_balls)) + fig("Run rate", Number(u.run_rate).toFixed(2)) + (d.rrr ? fig("Required rate", Number(d.rrr).toFixed(2)) : "");
+    const chase = d.need !== undefined;
+    q(".ring").hidden = !chase;
+    if (chase) {
+      q(".arc").style.strokeDashoffset = 100 - Math.min(100, u.runs / d.target * 100);
+      q(".ring b").textContent = d.need;
+      q(".ring span").textContent = "runs to get";
+    }
+    q(".equation").textContent = m.status !== "live" ? (m.winner ? `${m.winner} won` : m.status) + (chase ? `. Target ${d.target}.` : "")
+      : chase ? `${d.batting} need ${d.need} runs from ${d.left} balls. Target ${d.target}.` : "";
+    q(".balls").innerHTML = recentBalls(m.score_updates, u.innings).map(b =>
+      `<li class="${b.out ? "w" : b.runs >= 4 ? "big" : ""}">${b.out ? "W" : +b.runs}</li>`).join("");
+    $("announce").textContent = `${m.name}: ${d.batting} ${u.runs} for ${u.wickets} after ${overs(u.legal_balls)} overs`;
+  }
+
+  let hover = null;  // ball number under the pointer; survives re-renders
+  function renderChart() {
+    const m = matches.get(selected), box = $("chart");
+    if (!m?.score_updates.length) { box.innerHTML = `<p class="empty">The chart starts with the first score update.</p>`; $("legend").innerHTML = ""; return; }
+    const list = m.score_updates, colors = { 1: "var(--white)", 2: "var(--yellow)" };
+    const W = Math.max(300, box.clientWidth), H = 270, L = 34, R = 10, T = 12, B = 30;
+    const maxB = m.max_overs ? m.max_overs * 6 : Math.max(...list.map(u => u.legal_balls), 30);
+    const maxR = Math.ceil((Math.max(...list.map(u => u.runs)) + 10) / 50) * 50;
+    const x = b => L + b / maxB * (W - L - R), y = r => T + (1 - r / maxR) * (H - T - B);
+    let svg = "";
+    for (let r = 0; r <= maxR; r += 50) svg += `<line x1="${L}" x2="${W - R}" y1="${y(r)}" y2="${y(r)}" stroke="var(--line)"/><text x="${L - 6}" y="${y(r) + 4}" text-anchor="end">${r}</text>`;
+    const step = m.max_overs > 20 ? 10 : 5;
+    for (let o = 0; o * 6 <= maxB; o += step) svg += `<text x="${x(o * 6)}" y="${H - 8}" text-anchor="middle">${o}</text>`;
+    svg += `<text x="${W - R}" y="${H - 8}" text-anchor="end">${maxB % (step * 6) ? "overs" : ""}</text>`;
+    const inns = [...new Set(list.map(u => u.innings))];
+    for (const i of inns) {
+      const pts = list.filter(u => u.innings === i), c = colors[i] || "var(--green)";
+      svg += `<polygon fill="${c}" opacity=".14" points="${x(0)},${y(0)} ${pts.map(u => `${x(u.legal_balls)},${y(u.runs)}`).join(" ")} ${x(pts.at(-1).legal_balls)},${y(0)}"/>`;
+      svg += `<polyline fill="none" stroke="${c}" stroke-width="3" stroke-linejoin="round" points="${x(0)},${y(0)} ${pts.map(u => `${x(u.legal_balls)},${y(u.runs)}`).join(" ")}"/>`;
+      pts.forEach((u, k) => { if (u.wickets > (k ? pts[k - 1].wickets : 0) || u.wicket_flag) svg += `<circle cx="${x(u.legal_balls)}" cy="${y(u.runs)}" r="5" fill="var(--yellow)" stroke="var(--night)" stroke-width="2"/>`; });
+    }
+    $("legend").innerHTML = inns.map(i => `<span style="--c:${colors[i] || "var(--green)"}">${esc(list.find(u => u.innings === i).batting || "Innings " + i)}</span>`).join("") + `<span style="--c:var(--yellow)">Wicket</span>`;
+    box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Runs against overs for each innings">${svg}<line id="cross" y1="${T}" y2="${H - B}" stroke="var(--text)" stroke-dasharray="3 4" visibility="hidden"/></svg><div class="tip" hidden></div>`;
+
+    const el = box.querySelector("svg"), tip = box.querySelector(".tip"), cross = box.querySelector("#cross");
+    const show = () => {
+      if (hover === null) return;
+      const rows = inns.map(i => list.filter(u => u.innings === i && u.legal_balls <= hover).at(-1)).filter(Boolean);
+      cross.setAttribute("x1", x(hover)); cross.setAttribute("x2", x(hover)); cross.setAttribute("visibility", "visible");
+      tip.hidden = !rows.length;
+      tip.innerHTML = `Over ${overs(hover)}<br>` + rows.map(u => `${esc(u.batting || "Innings " + u.innings)} ${+u.runs}/${+u.wickets}${u.legal_balls < hover ? ` (at ${overs(u.legal_balls)})` : ""}`).join("<br>");
+      const half = tip.offsetWidth / 2;
+      tip.style.left = Math.min(Math.max(x(hover), half), box.clientWidth - half) + "px";
+    };
+    el.onpointermove = e => {
+      const px = (e.clientX - el.getBoundingClientRect().left) * W / el.clientWidth;
+      hover = Math.round(Math.min(maxB, Math.max(0, (px - L) / (W - L - R) * maxB))); show();
+    };
+    el.onpointerleave = () => { hover = null; tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+    show();
+  }
+
+  let alertsSig = "";
+  function renderAlerts() {
+    const sig = alerts.length + (alerts[0]?.at || "") + (alerts[0]?.text || "");
+    if (!alerts.length || sig === alertsSig) return;
+    alertsSig = sig;
+    $("alerts").innerHTML = alerts.map(a => `<li><span class="mark${a.kind === "stall" ? " stall" : ""}" aria-hidden="true">${a.kind === "stall" ? "!" : "W"}</span>
+      <div>${esc(a.text)}<small>${esc(a.name)}, ${new Date(a.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small></div></li>`).join("");
+  }
+
+  function renderResults() {
+    const q = $("search").value.trim().toLowerCase();
+    const rows = results.filter(r => `${r.team_a} ${r.team_b} ${r.venue}`.toLowerCase().includes(q));
+    $("results").innerHTML = rows.map(r => `<tr><td>${esc(r.date)}</td><td>${esc(r.team_a)} v ${esc(r.team_b)}</td><td>${esc(r.venue)}</td><td><b>${esc(r.winner)}</b></td></tr>`).join("")
+      || `<tr><td colspan="4" class="empty">${results.length ? "No results match that search. Try a team or city." : "No past results received yet."}</td></tr>`;
+  }
+
+  function renderPipelineMeta(snap) {
+    if (!snap?.pipeline) return;
+    const p = snap.pipeline, b = snap.budget || {}, s = snap.stats || {};
+    $("pipelineStats").textContent =
+      `Workers: ${p.workers_up}/${p.workers_target} · Queue: ${p.queue_depth} · DLQ: ${p.dlq_depth} · Rows: ${s.total_score_rows ?? 0} · API: ${b.cricketdata_hits ?? 0}/${b.daily_limit ?? 100}`;
+  }
+
+  /* ---------- transport ---------- */
+  function applySnapshot(snap) {
+    (snap.matches || []).forEach(merge);
+    if (snap.results) results = snap.results;
+    if (Array.isArray(snap.batches) && snap.batches.length) latestBatchId = snap.batches[0].batch_id;
+    renderResults();
+    renderPipelineMeta(snap);
+    render();
+  }
+
+  function handle(msg) {
+    if (msg.type === "pong") return;
+    if (msg.type === "snapshot") {
+      applySnapshot(msg);
+    } else if (msg.type === "event") {
+      if (msg.snapshot) applySnapshot(msg.snapshot);
+      if (msg.event?.type === "batch_dead_letter") {
+        addAlert("stall", { name: msg.event.batch_id || "Pipeline" }, `Dead-lettered after ${msg.event.retries} retries`, msg.event.timestamp);
+        renderAlerts();
+      }
+      pulse();
+    } else if (msg.type === "match") {
+      merge(msg.match);
+      pulse();
+      render();
+    }
+  }
+
+  function pulse() {
+    const ol = $("pipeline");
+    ol.classList.remove("run"); void ol.offsetWidth; ol.classList.add("run");
+  }
+
+  document.addEventListener("pointermove", e => {
+    const el = e.target.closest?.(".glow");
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    el.style.setProperty("--mx", `${e.clientX - r.left}px`);
+    el.style.setProperty("--my", `${e.clientY - r.top}px`);
+  });
+
+  function setConn(state, text) { $("conn").dataset.state = state; $("conn").textContent = text; }
+
+  function showBackendButtons() {
+    const nextBtn = $("nextBallBtn"), burstBtn = $("burstBtn"), replayBtn = $("replayBtn");
+    nextBtn.hidden = false; burstBtn.hidden = false; replayBtn.hidden = false;
+
+    const trigger = async (btn, url) => {
+      btn.disabled = true;
+      try {
+        const res = await fetch(url, { method: "POST" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.snapshot) { applySnapshot(data.snapshot); pulse(); }
+        }
+      } finally { btn.disabled = false; }
+    };
+
+    nextBtn.onclick = () => trigger(nextBtn, "/api/demo/next-ball");
+    burstBtn.onclick = () => trigger(burstBtn, "/api/demo/burst?count=8");
+    replayBtn.onclick = () => latestBatchId && trigger(replayBtn, `/api/demo/replay/${encodeURIComponent(latestBatchId)}`);
+  }
+
+  let retry = 1000;
+  function connect(wsUrl) {
+    const ws = new WebSocket(wsUrl);
+    ws.onopen = () => { retry = 1000; setConn("live", "Connected · WS"); };
+    ws.onmessage = e => { try { handle(JSON.parse(e.data)); } catch (err) { console.error("Bad message", err); } };
+    ws.onclose = () => {
+      setConn("down", `Disconnected. Retrying in ${retry / 1000}s`);
+      setTimeout(() => connect(wsUrl), retry);
+      retry = Math.min(retry * 2, 30000);
+    };
+  }
+
+  async function fetchSnapshotOnce() {
+    const res = await fetch("/api/snapshot");
+    if (!res.ok) throw new Error("Snapshot fetch failed");
+    const snap = await res.json();
+    applySnapshot(snap);
+  }
+
+  function startStaticDemo() {
+    setConn("demo", "Demo replay");
+    $("demoNote").hidden = false;
+    const demo = window.startDemo(handle), btn = $("pause");
+    btn.hidden = false;
+    btn.onclick = () => (btn.textContent = demo.toggle() ? "Resume demo" : "Pause demo");
+  }
+
+  /* ---------- pipeline explainer ---------- */
+  const stages = [
+    ["Sources", "Two cricket APIs and a CSV inbox. CricketData allows 100 hits a day."],
+    ["Ingestor", "A cron job runs every 5 minutes, saves each response as received and never cleans it."],
+    ["Staging", "Raw files are kept and tracked in the batches table, so any batch can be replayed."],
+    ["RabbitMQ", "One message per batch. A batch that fails 3 times moves to the dead-letter queue."],
+    ["4 workers", "Validate, clean and remove duplicates. They acknowledge only after the write succeeds."],
+    ["Supabase", "A unique key on match, innings and ball count means a repeat adds no row."],
+    ["Redis", "Workers publish an event after each batch."],
+    ["FastAPI", "Pushes the event over one WebSocket per browser, so this page never polls."]
+  ];
+  $("pipeline").innerHTML = stages.map(([n], i) => `<li style="--i:${i}"><button type="button" data-i="${i}">${n}</button></li>`).join("");
+  for (const ev of ["pointerover", "focusin", "click"])
+    $("pipeline").addEventListener(ev, e => { const i = e.target.dataset.i; if (i) $("stageText").textContent = stages[i][1]; });
+
+  /* ---------- start ---------- */
+  $("search").oninput = renderResults;
+  renderResults();
+  new ResizeObserver(() => matches.size && renderChart()).observe($("chart"));
+  setInterval(() => matches.size && render(), 30000);  // local clock for stall alerts; no network calls
+
+  async function boot() {
+    if (cfg.wsUrl && cfg.wsUrl !== "auto") {
+      showBackendButtons();
+      connect(cfg.wsUrl);
+      return;
+    }
+    try {
+      const res = await fetch("/api/config");
+      if (!res.ok) throw new Error("No backend");
+      const runtime = await res.json();
+      showBackendButtons();
+      if (runtime.supports_websocket) {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        connect(`${proto}//${location.host}/ws/scores`);
+      } else {
+        setConn("live", "Connected · Serverless");
+        await fetchSnapshotOnce();
+        setInterval(() => document.visibilityState === "visible" && fetchSnapshotOnce(), 20000);
+      }
+    } catch {
+      startStaticDemo();
+    }
+  }
+
+  boot();
+})();

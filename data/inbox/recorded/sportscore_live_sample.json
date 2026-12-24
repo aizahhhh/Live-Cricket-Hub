@@ -1,0 +1,45 @@
+{
+  "attribution": "Powered by SportScore API (public feed)",
+  "matches": [
+    {
+      "id": "match-pak-eng-t20-01",
+      "home": "Pakistan",
+      "away": "England",
+      "venue": "Gaddafi Stadium, Lahore",
+      "status": "live",
+      "match_format": "T20",
+      "observed_at": "2026-12-20T09:15:30Z"
+    },
+    {
+      "id": "match-ind-aus-odi-02",
+      "home": "India",
+      "away": "Australia",
+      "venue": "Melbourne Cricket Ground",
+      "status": "live",
+      "match_format": "ODI",
+      "observed_at": "2026-12-20T09:12:30Z"
+    },
+    {
+      "id": "match-sa-nz-t20-03",
+      "home": "South Africa",
+      "away": "New Zealand",
+      "venue": "Newlands, Cape Town",
+      "status": "stalled",
+      "match_format": "T20",
+      "observed_at": "2026-12-20T08:40:00Z"
+    },
+    {
+      "id": "match-sl-ban-t20-04",
+      "home": "SL",
+      "away": "BAN",
+      "venue": "R. Premadasa Stadium, Colombo",
+      "status": "live",
+      "match_format": "T20",
+      "runs": 128,
+      "wickets": 3,
+      "overs": 14.5,
+      "innings": 1,
+      "observed_at": "2026-12-20T09:16:00Z"
+    }
+  ]
+}

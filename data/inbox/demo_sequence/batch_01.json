@@ -1,0 +1,18 @@
+{
+  "data": [
+    {
+      "id": "match-pak-eng-t20-01",
+      "name": "Pakistan vs England, 3rd T20I",
+      "matchType": "T20",
+      "status": "Pakistan need 31 runs in 20 balls",
+      "venue": "Gaddafi Stadium, Lahore",
+      "dateTimeGMT": "2026-12-20T09:16:00Z",
+      "teams": ["PAK", "ENG"],
+      "targetRuns": 176,
+      "score": [
+        { "r": 175, "w": 6, "o": 20.0, "inning": "England Inning 1" },
+        { "r": 145, "w": 4, "o": 16.4, "inning": "Pakistan Inning 2" }
+      ]
+    }
+  ]
+}

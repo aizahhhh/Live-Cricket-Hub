@@ -1,0 +1,11 @@
+.git
+.env
+.venv
+venv
+__pycache__
+.pytest_cache
+data/local_dev.db
+data/staging/*.json
+data/staging/*.csv
+data/inbox/processed
+*.log

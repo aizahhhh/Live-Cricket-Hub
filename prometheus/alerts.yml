@@ -1,0 +1,30 @@
+groups:
+  - name: cricket_live_hub_alerts
+    interval: 15s
+    rules:
+      - alert: WorkerDown
+        expr: count(up{job="cricket-workers"} == 1) < 4 or absent(up{job="cricket-workers"})
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cricket Hub worker replica down"
+          description: "Fewer than 4 worker replicas are currently up and reporting metrics."
+
+      - alert: QueueBacklog
+        expr: max(rabbitmq_queue_messages_ready{queue="batches.raw"}) > 5 or max(cricket_hub_queue_depth) > 5
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "RabbitMQ batches.raw queue backlog growing"
+          description: "More than 5 raw cricket batches are waiting in batches.raw."
+
+      - alert: DeadLetterGrowing
+        expr: max(rabbitmq_queue_messages{queue="batches.dlq"}) > 0 or max(cricket_hub_dlq_depth) > 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dead-letter queue batches.dlq is non-empty"
+          description: "One or more batches failed 3 times and moved to batches.dlq."

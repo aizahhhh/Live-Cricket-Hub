@@ -1,0 +1,758 @@
+"""Database access layer for Supabase PostgreSQL (and local SQLite sandbox mode)."""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from shared.config import Settings, get_settings
+from shared.transformations import (
+    FORMAT_MAX_OVERS,
+    CleanMatchRecord,
+    CleanScoreRecord,
+    legal_balls_to_overs,
+)
+
+logger = logging.getLogger("cricket_hub.db")
+
+SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS batches (
+    batch_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'staged',
+    retries INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    records_total INTEGER NOT NULL DEFAULT 0,
+    records_inserted INTEGER NOT NULL DEFAULT 0,
+    records_rejected INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_batches_status_created
+    ON batches (status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS api_budget (
+    day TEXT PRIMARY KEY,
+    cricketdata_hits INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS matches (
+    match_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    team_a TEXT NOT NULL,
+    team_b TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'TBA',
+    status TEXT NOT NULL DEFAULT 'upcoming',
+    match_format TEXT NOT NULL DEFAULT 'T20',
+    target_runs INTEGER,
+    winner TEXT,
+    source_attribution TEXT,
+    last_updated TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_matches_status_updated
+    ON matches (status, last_updated DESC);
+
+CREATE TABLE IF NOT EXISTS score_updates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id TEXT NOT NULL REFERENCES matches(match_id) ON DELETE CASCADE,
+    innings INTEGER NOT NULL DEFAULT 1,
+    batting TEXT,
+    legal_balls INTEGER NOT NULL,
+    runs INTEGER NOT NULL,
+    wickets INTEGER NOT NULL,
+    run_rate REAL NOT NULL,
+    required_run_rate REAL,
+    wicket_flag INTEGER NOT NULL DEFAULT 0,
+    observed_at TEXT NOT NULL,
+    UNIQUE (match_id, innings, legal_balls)
+);
+
+CREATE INDEX IF NOT EXISTS idx_score_updates_match_observed
+    ON score_updates (match_id, innings, legal_balls DESC);
+"""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+class DatabaseClient:
+    """Unified repository supporting Supabase PostgreSQL and local SQLite."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        # Use Supabase PostgreSQL whenever DATABASE_URL is set; SQLite is only the fallback.
+        self.is_sqlite = not self.settings.database_url
+        if not self.is_sqlite:
+            import psycopg  # noqa: F401
+            self._psycopg = psycopg
+        else:
+            self._psycopg = None
+
+    @contextmanager
+    def connection(self) -> Iterator[Any]:
+        if self.is_sqlite:
+            self.settings.local_db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(
+                str(self.settings.local_db_path),
+                timeout=30.0,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        else:
+            # prepare_threshold=None disables prepared statements, which Supabase's
+            # transaction pooler (port 6543) does not support.
+            with self._psycopg.connect(
+                self.settings.database_url,
+                autocommit=False,
+                prepare_threshold=None,
+            ) as conn:
+                yield conn
+
+    def ensure_schema(self) -> None:
+        """Create database tables idempotently if they do not exist."""
+        if self.is_sqlite:
+            with self.connection() as conn:
+                conn.executescript(SQLITE_SCHEMA)
+            return
+
+        schema_path = Path(__file__).resolve().parent.parent / "db" / "schema.sql"
+        sql = schema_path.read_text(encoding="utf-8")
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                # Serialize schema creation so parallel Docker workers do not race.
+                cur.execute("SELECT pg_advisory_xact_lock(918273645)")
+                cur.execute(sql)
+            conn.commit()
+
+    def try_consume_api_budget(self, limit: int | None = None) -> tuple[bool, int]:
+        """Atomically check and increment today's CricketData hit count.
+
+        Returns `(allowed, updated_or_current_hits)`. Stops calling CricketData
+        once `cricketdata_hits >= limit` (100/day by default).
+        """
+        daily_limit = limit if limit is not None else self.settings.cricketdata_daily_limit
+        today = _utc_now().date().isoformat()
+        with self.connection() as conn:
+            if self.is_sqlite:
+                conn.execute(
+                    "INSERT INTO api_budget (day, cricketdata_hits) VALUES (?, 0) ON CONFLICT(day) DO NOTHING",
+                    (today,),
+                )
+                cur = conn.execute(
+                    """
+                    UPDATE api_budget
+                    SET cricketdata_hits = cricketdata_hits + 1
+                    WHERE day = ? AND cricketdata_hits < ?
+                    """,
+                    (today, daily_limit),
+                )
+                row = conn.execute(
+                    "SELECT cricketdata_hits FROM api_budget WHERE day = ?", (today,)
+                ).fetchone()
+                hits = int(row["cricketdata_hits"]) if row else 0
+                return (cur.rowcount == 1), hits
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO api_budget (day, cricketdata_hits)
+                    VALUES (%s, 0)
+                    ON CONFLICT (day) DO NOTHING
+                    """,
+                    (today,),
+                )
+                cur.execute(
+                    """
+                    UPDATE api_budget
+                    SET cricketdata_hits = cricketdata_hits + 1
+                    WHERE day = %s AND cricketdata_hits < %s
+                    RETURNING cricketdata_hits
+                    """,
+                    (today, daily_limit),
+                )
+                updated = cur.fetchone()
+                if updated:
+                    conn.commit()
+                    return True, int(updated[0])
+                cur.execute("SELECT cricketdata_hits FROM api_budget WHERE day = %s", (today,))
+                row = cur.fetchone()
+                conn.commit()
+                return False, int(row[0]) if row else daily_limit
+
+    def get_api_budget(self) -> dict[str, Any]:
+        today = _utc_now().date().isoformat()
+        with self.connection() as conn:
+            if self.is_sqlite:
+                row = conn.execute(
+                    "SELECT day, cricketdata_hits FROM api_budget WHERE day = ?", (today,)
+                ).fetchone()
+                hits = int(row["cricketdata_hits"]) if row else 0
+            else:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT day, cricketdata_hits FROM api_budget WHERE day = %s", (today,)
+                    )
+                    row = cur.fetchone()
+                    hits = int(row[1]) if row else 0
+        limit = self.settings.cricketdata_daily_limit
+        return {
+            "day": today,
+            "cricketdata_hits": hits,
+            "daily_limit": limit,
+            "remaining": max(limit - hits, 0),
+            "exhausted": hits >= limit,
+        }
+
+    def record_batch_staged(self, batch_id: str, source: str, file_path: str) -> None:
+        now = _utc_now()
+        with self.connection() as conn:
+            if self.is_sqlite:
+                conn.execute(
+                    """
+                    INSERT INTO batches (batch_id, source, file_path, status, retries, created_at, updated_at)
+                    VALUES (?, ?, ?, 'staged', 0, ?, ?)
+                    ON CONFLICT(batch_id) DO UPDATE SET
+                        status = 'staged',
+                        updated_at = excluded.updated_at
+                    """,
+                    (batch_id, source, file_path, _iso(now), _iso(now)),
+                )
+            else:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO batches (batch_id, source, file_path, status, retries, created_at, updated_at)
+                        VALUES (%s, %s, %s, 'staged', 0, %s, %s)
+                        ON CONFLICT (batch_id) DO UPDATE SET
+                            status = 'staged',
+                            updated_at = EXCLUDED.updated_at
+                        """,
+                        (batch_id, source, file_path, now, now),
+                    )
+                conn.commit()
+
+    def update_batch_status(
+        self,
+        batch_id: str,
+        status: str,
+        *,
+        retries: int | None = None,
+        error_message: str | None = None,
+        records_total: int | None = None,
+        records_inserted: int | None = None,
+        records_rejected: int | None = None,
+    ) -> None:
+        now = _utc_now()
+        with self.connection() as conn:
+            if self.is_sqlite:
+                conn.execute(
+                    """
+                    UPDATE batches
+                    SET status = ?,
+                        retries = COALESCE(?, retries),
+                        error_message = COALESCE(?, error_message),
+                        records_total = COALESCE(?, records_total),
+                        records_inserted = COALESCE(?, records_inserted),
+                        records_rejected = COALESCE(?, records_rejected),
+                        updated_at = ?
+                    WHERE batch_id = ?
+                    """,
+                    (
+                        status,
+                        retries,
+                        error_message,
+                        records_total,
+                        records_inserted,
+                        records_rejected,
+                        _iso(now),
+                        batch_id,
+                    ),
+                )
+            else:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE batches
+                        SET status = %s,
+                            retries = COALESCE(%s, retries),
+                            error_message = COALESCE(%s, error_message),
+                            records_total = COALESCE(%s, records_total),
+                            records_inserted = COALESCE(%s, records_inserted),
+                            records_rejected = COALESCE(%s, records_rejected),
+                            updated_at = %s
+                        WHERE batch_id = %s
+                        """,
+                        (
+                            status,
+                            retries,
+                            error_message,
+                            records_total,
+                            records_inserted,
+                            records_rejected,
+                            now,
+                            batch_id,
+                        ),
+                    )
+                conn.commit()
+
+    def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            if self.is_sqlite:
+                row = conn.execute(
+                    "SELECT * FROM batches WHERE batch_id = ?", (batch_id,)
+                ).fetchone()
+                return dict(row) if row else None
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT batch_id, source, file_path, status, retries, error_message,
+                           records_total, records_inserted, records_rejected, created_at, updated_at
+                    FROM batches WHERE batch_id = %s
+                    """,
+                    (batch_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return self._pg_batch_row(row)
+
+    def list_batches(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            if self.is_sqlite:
+                rows = conn.execute(
+                    "SELECT * FROM batches ORDER BY created_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+                return [dict(r) for r in rows]
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT batch_id, source, file_path, status, retries, error_message,
+                           records_total, records_inserted, records_rejected, created_at, updated_at
+                    FROM batches ORDER BY created_at DESC LIMIT %s
+                    """,
+                    (limit,),
+                )
+                return [self._pg_batch_row(r) for r in cur.fetchall()]
+
+    def upsert_matches_and_scores(
+        self,
+        matches: list[CleanMatchRecord],
+        score_updates: list[CleanScoreRecord],
+    ) -> dict[str, Any]:
+        """Persist normalized matches and idempotent score updates in one transaction.
+
+        Returns counts (`inserted`, `deduplicated`) and any newly detected wicket events.
+        """
+        inserted_count = 0
+        deduplicated_count = 0
+        wicket_events: list[dict[str, Any]] = []
+
+        with self.connection() as conn:
+            for match in matches:
+                if self.is_sqlite:
+                    conn.execute(
+                        """
+                        INSERT INTO matches (
+                            match_id, name, team_a, team_b, venue, status,
+                            match_format, target_runs, winner, source_attribution, last_updated
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(match_id) DO UPDATE SET
+                            name = excluded.name,
+                            team_a = excluded.team_a,
+                            team_b = excluded.team_b,
+                            venue = CASE WHEN excluded.venue != 'TBA' THEN excluded.venue ELSE matches.venue END,
+                            status = excluded.status,
+                            match_format = excluded.match_format,
+                            target_runs = COALESCE(excluded.target_runs, matches.target_runs),
+                            winner = COALESCE(excluded.winner, matches.winner),
+                            source_attribution = COALESCE(excluded.source_attribution, matches.source_attribution),
+                            last_updated = excluded.last_updated
+                        """,
+                        (
+                            match.match_id,
+                            match.name,
+                            match.team_a,
+                            match.team_b,
+                            match.venue,
+                            match.status,
+                            match.match_format,
+                            match.target_runs,
+                            match.winner,
+                            match.source_attribution,
+                            _iso(match.last_updated),
+                        ),
+                    )
+                else:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO matches (
+                                match_id, name, team_a, team_b, venue, status,
+                                match_format, target_runs, winner, source_attribution, last_updated
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (match_id) DO UPDATE SET
+                                name = EXCLUDED.name,
+                                team_a = EXCLUDED.team_a,
+                                team_b = EXCLUDED.team_b,
+                                venue = CASE WHEN EXCLUDED.venue <> 'TBA' THEN EXCLUDED.venue ELSE matches.venue END,
+                                status = EXCLUDED.status,
+                                match_format = EXCLUDED.match_format,
+                                target_runs = COALESCE(EXCLUDED.target_runs, matches.target_runs),
+                                winner = COALESCE(EXCLUDED.winner, matches.winner),
+                                source_attribution = COALESCE(EXCLUDED.source_attribution, matches.source_attribution),
+                                last_updated = EXCLUDED.last_updated
+                            """,
+                            (
+                                match.match_id,
+                                match.name,
+                                match.team_a,
+                                match.team_b,
+                                match.venue,
+                                match.status,
+                                match.match_format,
+                                match.target_runs,
+                                match.winner,
+                                match.source_attribution,
+                                match.last_updated,
+                            ),
+                        )
+
+            for sc in score_updates:
+                prev_wickets = self._get_prev_max_wickets(conn, sc.match_id, sc.innings, sc.legal_balls)
+                is_wicket = sc.wicket_flag or (prev_wickets is not None and sc.wickets > prev_wickets)
+
+                if self.is_sqlite:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO score_updates (
+                            match_id, innings, batting, legal_balls, runs, wickets,
+                            run_rate, required_run_rate, wicket_flag, observed_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(match_id, innings, legal_balls) DO NOTHING
+                        """,
+                        (
+                            sc.match_id,
+                            sc.innings,
+                            sc.batting,
+                            sc.legal_balls,
+                            sc.runs,
+                            sc.wickets,
+                            sc.run_rate,
+                            sc.required_run_rate,
+                            1 if is_wicket else 0,
+                            _iso(sc.observed_at),
+                        ),
+                    )
+                    was_inserted = cur.rowcount == 1
+                else:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO score_updates (
+                                match_id, innings, batting, legal_balls, runs, wickets,
+                                run_rate, required_run_rate, wicket_flag, observed_at
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (match_id, innings, legal_balls) DO NOTHING
+                            RETURNING id
+                            """,
+                            (
+                                sc.match_id,
+                                sc.innings,
+                                sc.batting,
+                                sc.legal_balls,
+                                sc.runs,
+                                sc.wickets,
+                                sc.run_rate,
+                                sc.required_run_rate,
+                                is_wicket,
+                                sc.observed_at,
+                            ),
+                        )
+                        was_inserted = cur.fetchone() is not None
+
+                if was_inserted:
+                    inserted_count += 1
+                    if is_wicket:
+                        wicket_events.append(
+                            {
+                                "match_id": sc.match_id,
+                                "innings": sc.innings,
+                                "legal_balls": sc.legal_balls,
+                                "overs": legal_balls_to_overs(sc.legal_balls),
+                                "runs": sc.runs,
+                                "wickets": sc.wickets,
+                                "observed_at": _iso(sc.observed_at),
+                            }
+                        )
+                else:
+                    deduplicated_count += 1
+
+            if not self.is_sqlite:
+                conn.commit()
+
+        return {
+            "inserted": inserted_count,
+            "deduplicated": deduplicated_count,
+            "wicket_events": wicket_events,
+        }
+
+    def _get_prev_max_wickets(
+        self, conn: Any, match_id: str, innings: int, legal_balls: int
+    ) -> int | None:
+        if self.is_sqlite:
+            row = conn.execute(
+                """
+                SELECT MAX(wickets) AS max_w FROM score_updates
+                WHERE match_id = ? AND innings = ? AND legal_balls < ?
+                """,
+                (match_id, innings, legal_balls),
+            ).fetchone()
+            return int(row["max_w"]) if row and row["max_w"] is not None else None
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT MAX(wickets) FROM score_updates
+                WHERE match_id = %s AND innings = %s AND legal_balls < %s
+                """,
+                (match_id, innings, legal_balls),
+            )
+            row = cur.fetchone()
+            return int(row[0]) if row and row[0] is not None else None
+
+    def list_matches_with_latest_scores(self, stale_seconds: int | None = None) -> list[dict[str, Any]]:
+        """Fetch all matches enriched with latest score per innings and staleness flags."""
+        threshold = stale_seconds if stale_seconds is not None else self.settings.stale_match_seconds
+        now = _utc_now()
+
+        with self.connection() as conn:
+            if self.is_sqlite:
+                match_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM matches ORDER BY last_updated DESC"
+                    ).fetchall()
+                ]
+                score_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM score_updates ORDER BY innings ASC, legal_balls ASC"
+                    ).fetchall()
+                ]
+            else:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT match_id, name, team_a, team_b, venue, status,
+                               match_format, target_runs, winner, source_attribution, last_updated
+                        FROM matches
+                        ORDER BY last_updated DESC
+                        """
+                    )
+                    match_rows = [
+                        {
+                            "match_id": r[0],
+                            "name": r[1],
+                            "team_a": r[2],
+                            "team_b": r[3],
+                            "venue": r[4],
+                            "status": r[5],
+                            "match_format": r[6],
+                            "target_runs": r[7],
+                            "winner": r[8],
+                            "source_attribution": r[9],
+                            "last_updated": _iso(r[10]) if isinstance(r[10], datetime) else str(r[10]),
+                        }
+                        for r in cur.fetchall()
+                    ]
+                    cur.execute(
+                        """
+                        SELECT id, match_id, innings, batting, legal_balls, runs, wickets,
+                               run_rate, required_run_rate, wicket_flag, observed_at
+                        FROM score_updates
+                        ORDER BY innings ASC, legal_balls ASC
+                        """
+                    )
+                    score_rows = [
+                        {
+                            "id": int(r[0]),
+                            "match_id": r[1],
+                            "innings": int(r[2]),
+                            "batting": r[3],
+                            "legal_balls": int(r[4]),
+                            "runs": int(r[5]),
+                            "wickets": int(r[6]),
+                            "run_rate": float(r[7]),
+                            "required_run_rate": float(r[8]) if r[8] is not None else None,
+                            "wicket_flag": bool(r[9]),
+                            "observed_at": _iso(r[10]) if isinstance(r[10], datetime) else str(r[10]),
+                        }
+                        for r in cur.fetchall()
+                    ]
+
+        scores_by_match: dict[str, list[dict[str, Any]]] = {}
+        for row in score_rows:
+            row["overs"] = legal_balls_to_overs(int(row["legal_balls"]))
+            row["wicket_flag"] = bool(row["wicket_flag"])
+            scores_by_match.setdefault(row["match_id"], []).append(row)
+
+        enriched: list[dict[str, Any]] = []
+        for match in match_rows:
+            m_scores = scores_by_match.get(match["match_id"], [])
+            for s in m_scores:
+                if not s.get("batting"):
+                    s["batting"] = (
+                        match["team_b"]
+                        if (int(s["innings"]) == 1 and match.get("target_runs"))
+                        else match["team_a"]
+                    )
+            latest_by_innings: dict[int, dict[str, Any]] = {}
+            for s in m_scores:
+                latest_by_innings[int(s["innings"])] = s
+            innings_list = [latest_by_innings[k] for k in sorted(latest_by_innings)]
+            current_score = innings_list[-1] if innings_list else None
+
+            last_dt = datetime.fromisoformat(match["last_updated"].replace("Z", "+00:00"))
+            age_seconds = max(0, int((now - last_dt).total_seconds()))
+            is_stalled = match["status"] == "stalled" or (
+                match["status"] == "live" and age_seconds > threshold
+            )
+
+            max_overs = FORMAT_MAX_OVERS.get(
+                str(match.get("match_format", "T20")).upper(), 20
+            )
+            enriched.append(
+                {
+                    **match,
+                    "max_overs": max_overs,
+                    "target": match.get("target_runs"),
+                    "is_stalled": is_stalled,
+                    "seconds_since_update": age_seconds,
+                    "innings_scores": innings_list,
+                    "current_score": current_score,
+                    "score_updates": m_scores,
+                    "history": m_scores[-24:],
+                }
+            )
+        return enriched
+
+    def get_match_history(self, match_id: str) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            if self.is_sqlite:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM score_updates
+                    WHERE match_id = ?
+                    ORDER BY innings ASC, legal_balls ASC
+                    """,
+                    (match_id,),
+                ).fetchall()
+                out = []
+                for r in rows:
+                    item = dict(r)
+                    item["overs"] = legal_balls_to_overs(int(item["legal_balls"]))
+                    item["wicket_flag"] = bool(item["wicket_flag"])
+                    out.append(item)
+                return out
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, match_id, innings, batting, legal_balls, runs, wickets,
+                           run_rate, required_run_rate, wicket_flag, observed_at
+                    FROM score_updates
+                    WHERE match_id = %s
+                    ORDER BY innings ASC, legal_balls ASC
+                    """,
+                    (match_id,),
+                )
+                return [
+                    {
+                        "id": int(r[0]),
+                        "match_id": r[1],
+                        "innings": int(r[2]),
+                        "batting": r[3],
+                        "legal_balls": int(r[4]),
+                        "overs": legal_balls_to_overs(int(r[4])),
+                        "runs": int(r[5]),
+                        "wickets": int(r[6]),
+                        "run_rate": float(r[7]),
+                        "required_run_rate": float(r[8]) if r[8] is not None else None,
+                        "wicket_flag": bool(r[9]),
+                        "observed_at": _iso(r[10]) if isinstance(r[10], datetime) else str(r[10]),
+                    }
+                    for r in cur.fetchall()
+                ]
+
+    def get_pipeline_stats(self) -> dict[str, Any]:
+        with self.connection() as conn:
+            if self.is_sqlite:
+                batch_counts = {
+                    r["status"]: int(r["cnt"])
+                    for r in conn.execute(
+                        "SELECT status, COUNT(*) AS cnt FROM batches GROUP BY status"
+                    ).fetchall()
+                }
+                score_count = int(
+                    conn.execute("SELECT COUNT(*) AS cnt FROM score_updates").fetchone()["cnt"]
+                )
+                match_count = int(
+                    conn.execute("SELECT COUNT(*) AS cnt FROM matches").fetchone()["cnt"]
+                )
+            else:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT status, COUNT(*) FROM batches GROUP BY status")
+                    batch_counts = {r[0]: int(r[1]) for r in cur.fetchall()}
+                    cur.execute("SELECT COUNT(*) FROM score_updates")
+                    score_count = int(cur.fetchone()[0])
+                    cur.execute("SELECT COUNT(*) FROM matches")
+                    match_count = int(cur.fetchone()[0])
+
+        return {
+            "batch_counts": batch_counts,
+            "total_score_rows": score_count,
+            "total_matches": match_count,
+            "api_budget": self.get_api_budget(),
+        }
+
+    @staticmethod
+    def _pg_batch_row(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "batch_id": row[0],
+            "source": row[1],
+            "file_path": row[2],
+            "status": row[3],
+            "retries": int(row[4]),
+            "error_message": row[5],
+            "records_total": int(row[6]),
+            "records_inserted": int(row[7]),
+            "records_rejected": int(row[8]),
+            "created_at": _iso(row[9]) if isinstance(row[9], datetime) else str(row[9]),
+            "updated_at": _iso(row[10]) if isinstance(row[10], datetime) else str(row[10]),
+        }

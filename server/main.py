@@ -1,0 +1,666 @@
+"""FastAPI + WebSocket + Serverless gateway for Cricket Live Hub.
+
+Supports three runtime modes:
+- `distributed`: Docker Compose (RabbitMQ + 4 Workers + Redis Pub/Sub + Supabase PostgreSQL)
+- `local`: Single-process local sandbox with async 4-worker pool and SQLite
+- `serverless`: Vercel Python Serverless Function with Supabase PostgreSQL (or /tmp SQLite fallback)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pika
+import redis.asyncio as aioredis
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse
+from prometheus_client import CONTENT_TYPE_LATEST, Gauge, generate_latest
+
+from ingestor.run_once import _stage_raw_bytes, run_ingest_cycle, stage_demo_sequence
+from server.local_runtime import LocalPipelineRuntime
+from shared.config import ROOT_DIR, Settings, get_settings
+from shared.db import DatabaseClient
+from shared.messaging import publish_batch_message
+from worker.main import BATCHES_PROCESSED, DEAD_LETTER_BATCHES, process_batch_payload
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("cricket_hub.api")
+
+API_BUDGET_USED = Gauge(
+    "cricket_hub_api_budget_used", "Daily CricketData API calls consumed"
+)
+MATCHES_LIVE = Gauge("cricket_hub_matches_live", "Number of active live matches")
+MATCHES_STALLED = Gauge(
+    "cricket_hub_matches_stalled", "Number of live matches currently flagged as stalled"
+)
+WS_CONNECTIONS = Gauge(
+    "cricket_hub_ws_connections", "Active browser WebSocket connections"
+)
+QUEUE_DEPTH_GAUGE = Gauge(
+    "cricket_hub_queue_depth", "Messages waiting in batches.raw queue"
+)
+DLQ_DEPTH_GAUGE = Gauge(
+    "cricket_hub_dlq_depth", "Messages currently in batches.dlq"
+)
+BATCHES_STATUS_GAUGE = Gauge(
+    "cricket_hub_batches_by_status", "Batch count per pipeline status", ["status"]
+)
+
+
+class ConnectionManager:
+    """Maintains one WebSocket per connected browser tab."""
+
+    def __init__(self) -> None:
+        self.active: set[WebSocket] = set()
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self.active.discard(ws)
+        WS_CONNECTIONS.set(len(self.active))
+
+    async def broadcast(self, message: dict[str, Any]) -> None:
+        dead: list[WebSocket] = []
+        payload = json.dumps(message)
+        for ws in list(self.active):
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(ws)
+
+
+settings: Settings = get_settings()
+db: DatabaseClient = DatabaseClient(settings)
+ws_manager = ConnectionManager()
+local_runtime: LocalPipelineRuntime | None = None
+recent_events: list[dict[str, Any]] = []
+demo_step_cursor: int = 0
+_schema_ready: bool = False
+
+
+def _ensure_ready_sync() -> None:
+    global _schema_ready
+    if not _schema_ready:
+        db.ensure_schema()
+        _schema_ready = True
+    if settings.runtime_mode == "serverless" and not db.list_batches(limit=1):
+        staged = run_ingest_cycle(
+            settings,
+            include_apis=True,
+            include_inbox=True,
+            archive_inbox=False,
+            publish=False,
+        )
+        for item in staged:
+            _process_batch_inline(item)
+
+
+def _process_batch_inline(item: dict[str, Any]) -> dict[str, Any]:
+    """Process a batch synchronously (used in serverless mode on Vercel)."""
+    batch_id = str(item["batch_id"])
+    source = str(item.get("source", "unknown"))
+    last_exc: Exception | None = None
+
+    for attempt in range(1, settings.max_batch_retries + 1):
+        try:
+            outcome = process_batch_payload(db, settings, item, publish_event=False)
+            outcome["worker_id"] = "serverless-worker"
+            recent_events.insert(0, outcome)
+            del recent_events[40:]
+            return outcome
+        except Exception as exc:
+            last_exc = exc
+            if attempt < settings.max_batch_retries:
+                db.update_batch_status(
+                    batch_id,
+                    "retrying",
+                    retries=attempt,
+                    error_message=str(exc),
+                )
+                BATCHES_PROCESSED.labels(source=source, status="retrying").inc()
+            else:
+                db.update_batch_status(
+                    batch_id,
+                    "dead_letter",
+                    retries=attempt,
+                    error_message=str(exc),
+                )
+                BATCHES_PROCESSED.labels(source=source, status="dead_letter").inc()
+                DEAD_LETTER_BATCHES.inc()
+                dlq_ev = {
+                    "type": "batch_dead_letter",
+                    "worker_id": "serverless-worker",
+                    "batch_id": batch_id,
+                    "source": source,
+                    "retries": attempt,
+                    "error": str(exc),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+                recent_events.insert(0, dlq_ev)
+                del recent_events[40:]
+                return dlq_ev
+    raise RuntimeError(str(last_exc))
+
+
+def _query_rabbitmq_metrics() -> dict[str, Any]:
+    if settings.runtime_mode == "serverless":
+        counts = db.get_pipeline_stats().get("batch_counts", {})
+        return {
+            "mode": "serverless",
+            "workers_up": 1,
+            "workers_target": 1,
+            "workers": [{"id": "serverless-inline", "state": "ready"}],
+            "queue_depth": counts.get("queued", 0),
+            "dlq_depth": counts.get("dead_letter", 0),
+            "recent_events": recent_events[:20],
+        }
+
+    if settings.runtime_mode == "local":
+        if local_runtime is not None:
+            return local_runtime.status_snapshot()
+        return {
+            "mode": "local",
+            "workers_up": 0,
+            "workers_target": 4,
+            "workers": [],
+            "queue_depth": 0,
+            "dlq_depth": 0,
+            "recent_events": recent_events[:20],
+        }
+
+    queue_depth = 0
+    dlq_depth = 0
+    consumers = 0
+    try:
+        params = pika.URLParameters(settings.rabbitmq_url)
+        params.socket_timeout = 2
+        conn = pika.BlockingConnection(params)
+        ch = conn.channel()
+        q_raw = ch.queue_declare(queue=settings.rabbitmq_queue, passive=True)
+        queue_depth = int(q_raw.method.message_count)
+        consumers = int(q_raw.method.consumer_count)
+        q_dlq = ch.queue_declare(queue=settings.rabbitmq_dlq, passive=True)
+        dlq_depth = int(q_dlq.method.message_count)
+        conn.close()
+    except Exception:
+        pass
+
+    return {
+        "mode": "distributed",
+        "workers_up": consumers,
+        "workers_target": 4,
+        "workers": [
+            {"id": f"worker-{i}", "state": "connected" if i <= consumers else "offline"}
+            for i in range(1, max(4, consumers) + 1)
+        ],
+        "queue_depth": queue_depth,
+        "dlq_depth": dlq_depth,
+        "recent_events": recent_events[:20],
+    }
+
+
+def _refresh_prometheus_gauges(snapshot: dict[str, Any]) -> None:
+    budget = snapshot["budget"]
+    API_BUDGET_USED.set(budget["cricketdata_hits"])
+    matches = snapshot["matches"]
+    MATCHES_LIVE.set(sum(1 for m in matches if m["status"] == "live"))
+    MATCHES_STALLED.set(sum(1 for m in matches if m.get("is_stalled")))
+    pipeline = snapshot["pipeline"]
+    QUEUE_DEPTH_GAUGE.set(pipeline.get("queue_depth", 0))
+    DLQ_DEPTH_GAUGE.set(pipeline.get("dlq_depth", 0))
+    counts = snapshot["stats"].get("batch_counts", {})
+    for st in ("staged", "queued", "processing", "retrying", "completed", "dead_letter"):
+        BATCHES_STATUS_GAUGE.labels(status=st).set(counts.get(st, 0))
+
+
+def build_full_snapshot() -> dict[str, Any]:
+    _ensure_ready_sync()
+    matches = db.list_matches_with_latest_scores()
+    batches = db.list_batches(limit=40)
+    stats = db.get_pipeline_stats()
+    pipeline = _query_rabbitmq_metrics()
+    results = [
+        {
+            "date": str(m.get("last_updated", ""))[:10],
+            "team_a": m["team_a"],
+            "team_b": m["team_b"],
+            "venue": m["venue"],
+            "winner": m.get("winner") or m.get("status", ""),
+        }
+        for m in matches
+        if m.get("status") == "completed"
+    ]
+    snapshot = {
+        "type": "snapshot",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "matches": matches,
+        "results": results,
+        "batches": batches,
+        "budget": stats["api_budget"],
+        "stats": stats,
+        "pipeline": pipeline,
+        "recent_events": pipeline.get("recent_events", recent_events[:20]),
+        "attribution": "Powered by CricketData API & SportScore API (public feed)",
+    }
+    _refresh_prometheus_gauges(snapshot)
+    return snapshot
+
+
+async def _redis_listener_loop() -> None:
+    """Subscribe to Redis pub/sub and push live updates over WebSockets."""
+    while True:
+        client = None
+        pubsub = None
+        try:
+            client = aioredis.from_url(settings.redis_url, decode_responses=True)
+            pubsub = client.pubsub()
+            await pubsub.subscribe(settings.redis_channel)
+            logger.info("Subscribed to Redis pub/sub channel %s", settings.redis_channel)
+            async for msg in pubsub.listen():
+                if msg.get("type") != "message":
+                    continue
+                try:
+                    event = json.loads(msg["data"])
+                except Exception:
+                    continue
+                recent_events.insert(0, event)
+                del recent_events[40:]
+                snapshot = await asyncio.to_thread(build_full_snapshot)
+                await ws_manager.broadcast({"type": "event", "event": event, "snapshot": snapshot})
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Redis pub/sub listener error: %s; reconnecting...", exc)
+            await asyncio.sleep(2.0)
+        finally:
+            if pubsub is not None:
+                await pubsub.close()
+            if client is not None:
+                await client.close()
+
+
+async def _local_event_listener_loop() -> None:
+    """Bridge local in-process runtime events to browser WebSockets."""
+    assert local_runtime is not None
+    q = local_runtime.subscribe()
+    try:
+        while True:
+            event = await q.get()
+            snapshot = await asyncio.to_thread(build_full_snapshot)
+            await ws_manager.broadcast({"type": "event", "event": event, "snapshot": snapshot})
+    except asyncio.CancelledError:
+        pass
+    finally:
+        local_runtime.unsubscribe(q)
+
+
+async def _stalled_monitor_loop() -> None:
+    """Detect newly stalled matches server-side and push alerts over WebSocket."""
+    known_stalled: set[str] = set()
+    while True:
+        try:
+            await asyncio.sleep(15.0)
+            snapshot = await asyncio.to_thread(build_full_snapshot)
+            current_stalled = {
+                m["match_id"] for m in snapshot["matches"] if m.get("is_stalled")
+            }
+            if current_stalled != known_stalled:
+                newly_stalled = sorted(current_stalled - known_stalled)
+                known_stalled = current_stalled
+                if newly_stalled and ws_manager.active:
+                    await ws_manager.broadcast(
+                        {
+                            "type": "event",
+                            "event": {
+                                "type": "stalled_alert",
+                                "match_ids": newly_stalled,
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                            },
+                            "snapshot": snapshot,
+                        }
+                    )
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Stalled monitor tick error: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global local_runtime, _schema_ready
+    db.ensure_schema()
+    _schema_ready = True
+
+    if settings.runtime_mode == "serverless":
+        await asyncio.to_thread(_ensure_ready_sync)
+        yield
+        return
+
+    bg_tasks: list[asyncio.Task[Any]] = []
+    if settings.runtime_mode == "local":
+        local_runtime = LocalPipelineRuntime(settings, db)
+        await local_runtime.start()
+        bg_tasks.append(asyncio.create_task(_local_event_listener_loop()))
+        if not db.list_batches(limit=1):
+            staged = await asyncio.to_thread(
+                run_ingest_cycle,
+                settings,
+                include_apis=True,
+                include_inbox=True,
+                archive_inbox=False,
+                publish=False,
+            )
+            for item in staged:
+                await local_runtime.enqueue_batch(item)
+    else:
+        bg_tasks.append(asyncio.create_task(_redis_listener_loop()))
+
+    bg_tasks.append(asyncio.create_task(_stalled_monitor_loop()))
+    try:
+        yield
+    finally:
+        for task in bg_tasks:
+            task.cancel()
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+        if local_runtime is not None:
+            await local_runtime.stop()
+            local_runtime = None
+
+
+app = FastAPI(
+    title="Cricket Live Hub API",
+    version="1.1.0",
+    description="Live Data Pipeline, WebSocket Broadcast & Observability API",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "runtime_mode": settings.runtime_mode,
+        "database_backend": "sqlite" if db.is_sqlite else "supabase_postgres",
+        "ws_clients": len(ws_manager.active),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/config")
+async def get_runtime_config() -> dict[str, Any]:
+    return {
+        "runtime_mode": settings.runtime_mode,
+        "supports_websocket": settings.runtime_mode != "serverless",
+        "database_backend": "sqlite" if db.is_sqlite else "supabase_postgres",
+        "is_vercel": bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV")),
+    }
+
+
+@app.get("/metrics")
+async def prometheus_metrics() -> PlainTextResponse:
+    await asyncio.to_thread(build_full_snapshot)
+    return PlainTextResponse(
+        content=generate_latest().decode("utf-8"),
+        media_type=CONTENT_TYPE_LATEST,
+    )
+
+
+@app.get("/api/snapshot")
+async def get_snapshot() -> dict[str, Any]:
+    return await asyncio.to_thread(build_full_snapshot)
+
+
+@app.get("/api/matches")
+async def get_matches() -> list[dict[str, Any]]:
+    await asyncio.to_thread(_ensure_ready_sync)
+    return await asyncio.to_thread(db.list_matches_with_latest_scores)
+
+
+@app.get("/api/matches/{match_id}/history")
+async def get_match_history(match_id: str) -> list[dict[str, Any]]:
+    await asyncio.to_thread(_ensure_ready_sync)
+    return await asyncio.to_thread(db.get_match_history, match_id)
+
+
+@app.get("/api/batches")
+async def get_batches() -> list[dict[str, Any]]:
+    await asyncio.to_thread(_ensure_ready_sync)
+    return await asyncio.to_thread(db.list_batches, 60)
+
+
+@app.get("/api/budget")
+async def get_budget() -> dict[str, Any]:
+    await asyncio.to_thread(_ensure_ready_sync)
+    return await asyncio.to_thread(db.get_api_budget)
+
+
+async def _dispatch_staged(staged_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if settings.runtime_mode == "serverless":
+        outcomes: list[dict[str, Any]] = []
+        for item in staged_items:
+            outcomes.append(await asyncio.to_thread(_process_batch_inline, item))
+        return outcomes
+    if local_runtime is not None:
+        for item in staged_items:
+            await local_runtime.enqueue_batch(item)
+    return []
+
+
+def _resolve_replay_file(batch: dict[str, Any]) -> Path | None:
+    candidate = Path(str(batch["file_path"]))
+    if candidate.exists():
+        return candidate
+    source = str(batch.get("source", ""))
+    if source == "csv_inbox":
+        p = settings.inbox_dir / "past_results.csv"
+        return p if p.exists() else None
+    if source == "sportscore":
+        p = settings.inbox_dir / "recorded" / "sportscore_live_sample.json"
+        return p if p.exists() else None
+    p = settings.inbox_dir / "recorded" / "cricketdata_live_sample.json"
+    return p if p.exists() else None
+
+
+@app.post("/api/demo/ingest")
+async def trigger_ingest() -> dict[str, Any]:
+    publish_rmq = settings.runtime_mode == "distributed"
+    staged = await asyncio.to_thread(
+        run_ingest_cycle,
+        settings,
+        include_apis=True,
+        include_inbox=True,
+        archive_inbox=False,
+        publish=publish_rmq,
+    )
+    outcomes = await _dispatch_staged(staged)
+    snapshot = await asyncio.to_thread(build_full_snapshot)
+    return {
+        "staged_count": len(staged),
+        "batches": staged,
+        "outcomes": outcomes,
+        "snapshot": snapshot,
+    }
+
+
+@app.post("/api/demo/next-ball")
+async def trigger_next_ball() -> dict[str, Any]:
+    global demo_step_cursor
+    seq_dir = settings.inbox_dir / "demo_sequence"
+    files = sorted(p for p in seq_dir.iterdir() if p.is_file() and p.suffix == ".json")
+    if not files:
+        raise HTTPException(status_code=404, detail="No demo_sequence files available")
+
+    target = files[demo_step_cursor % len(files)]
+    demo_step_cursor += 1
+    raw_bytes = target.read_bytes()
+    item = await asyncio.to_thread(
+        _stage_raw_bytes,
+        db,
+        settings,
+        source="cricketdata",
+        raw_bytes=raw_bytes,
+        extension="json",
+        publish=(settings.runtime_mode == "distributed"),
+    )
+    outcomes = await _dispatch_staged([item])
+    snapshot = await asyncio.to_thread(build_full_snapshot)
+    return {
+        "step": demo_step_cursor,
+        "file": target.name,
+        "batch": item,
+        "outcomes": outcomes,
+        "snapshot": snapshot,
+    }
+
+
+@app.post("/api/demo/burst")
+async def trigger_burst(count: int = 8) -> dict[str, Any]:
+    count = max(1, min(count, 16))
+    staged = await asyncio.to_thread(
+        stage_demo_sequence,
+        settings,
+        limit=count,
+        publish=(settings.runtime_mode == "distributed"),
+    )
+    outcomes = await _dispatch_staged(staged)
+    snapshot = await asyncio.to_thread(build_full_snapshot)
+    return {
+        "burst_count": len(staged),
+        "batches": staged,
+        "outcomes": outcomes,
+        "snapshot": snapshot,
+    }
+
+
+@app.post("/api/demo/replay/{batch_id}")
+async def replay_batch(batch_id: str) -> dict[str, Any]:
+    batch = await asyncio.to_thread(db.get_batch, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail=f"Batch {batch_id} not found")
+
+    resolved_path = _resolve_replay_file(batch)
+    file_path_str = str(resolved_path) if resolved_path else str(batch["file_path"])
+    msg = {
+        "batch_id": batch["batch_id"],
+        "source": batch["source"],
+        "file_path": file_path_str,
+        "replayed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if settings.runtime_mode == "serverless":
+        outcomes = await _dispatch_staged([msg])
+        snapshot = await asyncio.to_thread(build_full_snapshot)
+        return {
+            "replayed": batch_id,
+            "status": "completed",
+            "outcomes": outcomes,
+            "snapshot": snapshot,
+        }
+    if local_runtime is not None:
+        await local_runtime.enqueue_batch(msg)
+    else:
+        await asyncio.to_thread(publish_batch_message, msg, settings)
+        await asyncio.to_thread(db.update_batch_status, batch_id, "queued")
+    snapshot = await asyncio.to_thread(build_full_snapshot)
+    return {"replayed": batch_id, "status": "queued", "snapshot": snapshot}
+
+
+@app.post("/api/demo/poison")
+async def inject_poison_batch() -> dict[str, Any]:
+    poison_payload = json.dumps(
+        {
+            "force_fail": True,
+            "reason": "Simulated schema corruption to demonstrate 3-retry DLQ routing",
+        }
+    ).encode("utf-8")
+    item = await asyncio.to_thread(
+        _stage_raw_bytes,
+        db,
+        settings,
+        source="cricketdata",
+        raw_bytes=poison_payload,
+        extension="json",
+        publish=(settings.runtime_mode == "distributed"),
+    )
+    outcomes = await _dispatch_staged([item])
+    snapshot = await asyncio.to_thread(build_full_snapshot)
+    return {"poison_batch": item, "outcomes": outcomes, "snapshot": snapshot}
+
+
+@app.post("/api/demo/workers/scale")
+async def scale_local_workers(count: int = 4) -> dict[str, Any]:
+    if settings.runtime_mode == "serverless":
+        snapshot = await asyncio.to_thread(build_full_snapshot)
+        return {
+            "mode": "serverless",
+            "workers_up": 1,
+            "message": "Running on Vercel Serverless Functions; worker scaling applies to Docker Compose (`docker compose up -d --scale worker=4`) or local_preview.py.",
+            "snapshot": snapshot,
+        }
+    if local_runtime is None:
+        return {
+            "mode": "distributed",
+            "message": f"Run `docker compose up -d --scale worker={count}` to scale Compose replicas.",
+        }
+    await local_runtime.scale_workers(count)
+    snapshot = await asyncio.to_thread(build_full_snapshot)
+    await ws_manager.broadcast(
+        {
+            "type": "event",
+            "event": {
+                "type": "worker_scale",
+                "workers_up": count,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            },
+            "snapshot": snapshot,
+        }
+    )
+    return {"mode": "local", "workers_up": count, "snapshot": snapshot}
+
+
+@app.websocket("/ws/scores")
+async def websocket_scores(websocket: WebSocket) -> None:
+    await websocket.accept()
+    try:
+        initial = await asyncio.to_thread(build_full_snapshot)
+        await websocket.send_text(json.dumps(initial))
+        ws_manager.active.add(websocket)
+        WS_CONNECTIONS.set(len(ws_manager.active))
+        while True:
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
+            elif msg == "refresh":
+                snap = await asyncio.to_thread(build_full_snapshot)
+                await websocket.send_text(json.dumps(snap))
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)
+
+
+FRONTEND_DIR = ROOT_DIR / "frontend"
+if FRONTEND_DIR.exists() and not os.getenv("VERCEL"):
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str) -> FileResponse:
+        target = FRONTEND_DIR / full_path
+        if full_path and target.exists() and target.is_file():
+            return FileResponse(str(target))
+        return FileResponse(str(FRONTEND_DIR / "index.html"))

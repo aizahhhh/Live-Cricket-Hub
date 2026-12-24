@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Cricket Live Hub
+    orgId: 1
+    folder: Cricket Live Hub
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 15
+    options:
+      path: /etc/grafana/provisioning/dashboards

@@ -1,0 +1,1 @@
+*/5 * * * * root . /etc/container_env.sh; cd /app && /usr/local/bin/python -m ingestor.run_once --mode all >> /proc/1/fd/1 2>&1
