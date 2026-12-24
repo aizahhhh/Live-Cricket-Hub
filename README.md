@@ -27,7 +27,7 @@
 
 ---
 
-## What Is This Project? (In Plain English)
+## What Is This Project? 
 
 Imagine running a **live TV cricket commentary room**:
 
