@@ -33,9 +33,9 @@ Imagine running a **live TV cricket commentary room**:
 1. **Reporters** check match scores every 5 minutes from two online sports services and a folder of past match spreadsheets.
 2. They **never scribble over or change** what they receive — they place an exact copy into a filing cabinet so nothing is ever lost and any update can be re-checked later.
 3. They drop a small ticket for each update into a **waiting line** (a queue).
-4. **Four assistants** (workers) pick up tickets from the line one by one. Each assistant checks for mistakes, fixes messy team names, calculates useful numbers like run rate, and neatly files the result into a **cloud notebook** (our database).
-5. If an assistant accidentally steps out or crashes, **nothing is lost** — the ticket goes right back into the waiting line for another assistant to finish. If a ticket is badly broken 3 times in a row, it gets moved to a special **"needs review" tray** (the dead-letter queue) instead of blocking everyone else.
-6. The moment an assistant saves a score, a **bell rings** (Redis) and the **live website** updates every open browser screen instantly — no need to refresh the page!
+4. **Four helpers** (workers) pick up tickets from the line one by one. Each helper checks for mistakes, fixes messy team names, calculates useful numbers like run rate, and neatly files the result into a **cloud notebook** (our database).
+5. If a helper accidentally steps out or crashes, **nothing is lost** — the ticket goes right back into the waiting line for another helper to finish. If a ticket is badly broken 3 times in a row, it gets moved to a special **"needs review" tray** (the dead-letter queue) instead of blocking everyone else.
+6. The moment a helper saves a score, a **bell rings** (Redis) and the **live website** updates every open browser screen instantly — no need to refresh the page!
 7. A **control room** (Prometheus & Grafana) watches the whole setup every 15 seconds and raises an alert if a worker goes missing, too many updates pile up, or broken updates land in the review tray.
 
 **Every part runs in its own neat box (Docker container), and one single command starts the whole project.**
@@ -96,7 +96,7 @@ Grafana turns raw system numbers into a live health screen that updates every 5 
 
 ### 6. Prometheus Monitoring (All 6 Health Checks `UP`)
 
-Prometheus automatically checks in on the web server (`cricket-api`), all 4 worker assistants (`cricket-workers`), and the message queue (`rabbitmq`) every 15 seconds. Every green **`UP`** badge confirms that component is alive and reporting metrics.
+Prometheus automatically checks in on the web server (`cricket-api`), all 4 worker helpers (`cricket-workers`), and the message queue (`rabbitmq`) every 15 seconds. Every green **`UP`** badge confirms that component is alive and reporting metrics.
 
 ![Prometheus targets page showing cricket-api, all 4 cricket-workers, and rabbitmq all UP](docs/screenshots/06-prometheus-targets.png)
 
@@ -121,7 +121,7 @@ flowchart LR
     A["Cricket APIs +<br/>CSV Past Results"] --> B["Ingestor<br/>(Runs every 5 min)"]
     B --> C["Staging Folder<br/>(Exact raw copies)"]
     B --> D["RabbitMQ Queue<br/>(batches.raw)"]
-    D --> E["4 Worker Assistants<br/>(Clean & verify)"]
+    D --> E["4 Worker Helpers<br/>(Clean & verify)"]
     D -. "After 3 failures" .-> DLQ["Review Tray<br/>(batches.dlq)"]
     E --> F["Supabase Cloud DB<br/>(Safe, no duplicates)"]
     E --> G["Redis Bell<br/>(Pub/Sub alert)"]
