@@ -1,174 +1,384 @@
-# Cricket Live Hub — Live Match Centre & Data Pipeline
+# Cricket Live Hub
 
-A distributed live cricket score pipeline and editorial match centre built for **AI-239 Programming for AI (UET Lahore)**.
+**Live cricket scores, automatic data cleaning, and a real-time health dashboard — built for AI-239 Programming for AI at UET Lahore.**
 
-## Architecture
+> **Team:** Aiza Kashif (`2025-AI-251`) & Umama Ume Amen (`2025-AI-264`), Section A  
+> **Submitted to:** Sir Shabban Satti, Department of Electrical Engineering, UET Lahore  
+> **Proposal:** [Cricket_Live_Hub_Proposal.pdf](Cricket_Live_Hub_Proposal.pdf)
 
+---
+
+## Table of Contents
+
+1. [What Is This Project? (In Plain English)](#what-is-this-project-in-plain-english)
+2. [How It Looks — Project Screenshots](#how-it-looks--project-screenshots)
+3. [How a Score Travels to Your Screen](#how-a-score-travels-to-your-screen)
+4. [Where the Cricket Data Comes From](#where-the-cricket-data-comes-from)
+5. [How the Data Is Cleaned Before You See It](#how-the-data-is-cleaned-before-you-see-it)
+6. [The 4 Database Tables (Where Everything Is Saved)](#the-4-database-tables-where-everything-is-saved)
+7. [The 5 Big Engineering Goals (Explained Simply)](#the-5-big-engineering-goals-explained-simply)
+8. [How to Run the Project](#how-to-run-the-project)
+9. [How to Present This Project to the Professor (Viva Guide)](#how-to-present-this-project-to-the-professor-viva-guide)
+10. [Who Built What](#who-built-what)
+11. [Folder Guide (What Each Folder Does)](#folder-guide-what-each-folder-does)
+12. [Common Questions & Troubleshooting](#common-questions--troubleshooting)
+13. [Simple Word Glossary](#simple-word-glossary)
+
+---
+
+## What Is This Project? (In Plain English)
+
+Imagine running a **live TV cricket commentary room**:
+
+1. **Reporters** check match scores every 5 minutes from two online sports services and a folder of past match spreadsheets.
+2. They **never scribble over or change** what they receive — they place an exact copy into a filing cabinet so nothing is ever lost and any update can be re-checked later.
+3. They drop a small ticket for each update into a **waiting line** (a queue).
+4. **Four assistants** (workers) pick up tickets from the line one by one. Each assistant checks for mistakes, fixes messy team names, calculates useful numbers like run rate, and neatly files the result into a **cloud notebook** (our database).
+5. If an assistant accidentally steps out or crashes, **nothing is lost** — the ticket goes right back into the waiting line for another assistant to finish. If a ticket is badly broken 3 times in a row, it gets moved to a special **"needs review" tray** (the dead-letter queue) instead of blocking everyone else.
+6. The moment an assistant saves a score, a **bell rings** (Redis) and the **live website** updates every open browser screen instantly — no need to refresh the page!
+7. A **control room** (Prometheus & Grafana) watches the whole setup every 15 seconds and raises an alert if a worker goes missing, too many updates pile up, or broken updates land in the review tray.
+
+**Every part runs in its own neat box (Docker container), and one single command starts the whole project.**
+
+---
+
+## How It Looks — Project Screenshots
+
+### 1. Live Scorecard (Main Page)
+
+The main screen opens straight onto a stadium-style scoreboard. You can scroll through matches along the top strip (active matches appear first), view the big flipping score digits, check overs, run rate, required run rate, and see how many runs are needed inside the yellow chase ring. Notice **`Connected · WS`** at the top right — that means the page stays connected for instant updates without refreshing.
+
+![Cricket Live Hub Live Scorecard showing Pakistan vs England 179/5 chase ring and match selector strip](docs/screenshots/01-live-scorecard.png)
+
+---
+
+### 2. Run Progress Chart, Live Alerts & Searchable Past Results
+
+Scroll down on the main page to see:
+- **Run progress chart:** compares both teams' scores over time (white line for 1st innings, yellow line for 2nd innings, yellow dots where wickets fell). Hover over the chart to inspect any over.
+- **Alerts panel:** automatically notifies you when a wicket falls or when a live match stops sending updates (stalled).
+- **Past results table:** displays finished matches and past results from the CSV spreadsheet folder, with a live search box for any team or stadium.
+
+![Run progress chart, wicket and stalled alerts, and searchable past results table](docs/screenshots/02-chart-alerts-results.png)
+
+---
+
+### 3. Pipeline & Workers Tab (Behind-the-Scenes Control Panel)
+
+Click the **Pipeline & Workers** tab to watch the engine working live:
+- **5 summary cards:** how many workers are online (`4/4`), updates waiting in line (`0`), broken updates in the review tray (`0`), total clean score rows saved (`70`), and today's free API usage meter (`11/100`).
+- **Demo buttons:** trigger a fresh data fetch, send a burst of 8 updates at once, test the 3-retry error tray with a fake broken update, or pause/scale workers.
+- **Worker Replicas:** shows each running worker container's live network address and green `up` status.
+- **Quick Links:** one-click shortcuts to Grafana, Prometheus, RabbitMQ, and raw metrics.
+
+![Pipeline and Workers tab with KPI cards, viva control buttons, 4 worker replicas, and dashboard links](docs/screenshots/03-pipeline-workers.png)
+
+---
+
+### 4. Batch Log (Automatic 5-Minute History)
+
+Every raw file collected by the system is logged here with its exact arrival time, status, number of retries, rows inserted, and rejected rows. Look at the timestamps — **`17:05`, `17:10`, `17:15`, `17:20`, `17:25`, `17:30`, `17:35`** UTC — proving the automatic collector runs every 5 minutes like clockwork. Clicking **Replay** on any row re-sends that exact batch so you can prove duplicates are never added twice.
+
+![Batch Log table showing automatic 5-minute cron runs and per-batch Replay buttons](docs/screenshots/04-batch-log-journey.png)
+
+---
+
+### 5. Grafana Health Dashboard (Control Room)
+
+Grafana turns raw system numbers into a live health screen that updates every 5 seconds:
+- Top row: **Workers Up** (`4`), **Queue Depth** (`0`), **Batches Per Minute** (`1.3`), **Dead-Letter Count** (`0`), and **CricketData API Budget** (`11` out of `100`).
+- Middle row: live graphs showing queue spikes, dead-letter test spikes, worker throughput, and skipped duplicates over time.
+- Bottom row: live alert rules (**`DeadLetterGrowing`**, **`QueueBacklog`**, **`WorkerDown`**), all green (`Normal`) when the system is healthy.
+
+![Grafana health dashboard showing workers up, queue depth, batches per minute, DLQ count, API budget gauge, charts, and alert statuses](docs/screenshots/05-grafana-dashboard.png)
+
+---
+
+### 6. Prometheus Monitoring (All 6 Health Checks `UP`)
+
+Prometheus automatically checks in on the web server (`cricket-api`), all 4 worker assistants (`cricket-workers`), and the message queue (`rabbitmq`) every 15 seconds. Every green **`UP`** badge confirms that component is alive and reporting metrics.
+
+![Prometheus targets page showing cricket-api, all 4 cricket-workers, and rabbitmq all UP](docs/screenshots/06-prometheus-targets.png)
+
+---
+
+### 7. RabbitMQ Queues (The Waiting Line & Error Tray)
+
+RabbitMQ manages the waiting line for updates:
+- **`batches.raw`:** the main waiting line holding new updates until a worker picks them up.
+- **`batches.dlq`:** the dead-letter queue ("needs review" tray) where any update that fails **3 times** is safely parked.
+
+Both queues show durable (`D`) and `running`, with `0` stuck messages when workers have caught up.
+
+![RabbitMQ Management UI showing batches.raw and batches.dlq queues running cleanly](docs/screenshots/07-rabbitmq-queues.png)
+
+---
+
+## How a Score Travels to Your Screen
+
+```mermaid
+flowchart LR
+    A["Cricket APIs +<br/>CSV Past Results"] --> B["Ingestor<br/>(Runs every 5 min)"]
+    B --> C["Staging Folder<br/>(Exact raw copies)"]
+    B --> D["RabbitMQ Queue<br/>(batches.raw)"]
+    D --> E["4 Worker Assistants<br/>(Clean & verify)"]
+    D -. "After 3 failures" .-> DLQ["Review Tray<br/>(batches.dlq)"]
+    E --> F["Supabase Cloud DB<br/>(Safe, no duplicates)"]
+    E --> G["Redis Bell<br/>(Pub/Sub alert)"]
+    G --> H["FastAPI Server<br/>(Live WebSocket)"]
+    H --> I["Your Browser<br/>(Instant scorecard)"]
+    E --> J["Prometheus + Grafana<br/>(Health & alerts)"]
 ```
-APIs + CSV Inbox ──▶ Ingestor (cron, 5m) ──▶ Staging (raw files) ──▶ RabbitMQ (batches.raw + DLQ)
-                                                                            │
-                                                                    4x Workers (ack after DB write)
-                                                                       │                    │
-                                                             Supabase PostgreSQL      Redis Pub/Sub
-                                                                       │                    │
-                                                            Prometheus + Grafana     FastAPI WebSocket
-                                                                                            │
-                                                                                Match Centre Web App
-```
 
-### Core Components
-- **Ingestor (`ingestor/run_once.py`)**: Scheduled every 5 minutes via `cron` (`*/5 * * * *`). Collects from **CricketData API** (enforcing the 100 hits/day cap via `api_budget`), **SportScore API** (public feed with attribution), and **`data/inbox/*.csv`** past match results. Saves raw payloads verbatim into `data/staging/`, records `batches`, publishes one message per batch to RabbitMQ `batches.raw`, and exits.
-- **RabbitMQ + Dead-Letter Queue**: Durable `batches.raw` queue routed via `dlx.batches` to `batches.dlq` after 3 failed attempts.
-- **4x Transformation Workers (`worker/main.py`)**: Python 3.11 consumers (`prefetch_count=1`) that validate (required fields, wickets `0..10`, balls `1..6` per over), normalize team names, convert overs (`16.2` → `98` legal balls), store timestamps in UTC, compute `run_rate`, `required_run_rate`, `match_status`, and `wicket_flag`, write idempotently (`INSERT ... ON CONFLICT (match_id, innings, legal_balls) DO NOTHING`), acknowledge only after DB commit, and publish events to Redis Pub/Sub.
-- **FastAPI Server (`server/main.py`, `api/index.py`) & Build-Free Frontend (`frontend/`)**:
-  - Plain HTML, CSS, and JavaScript stadium scoreboard (green, white, and yellow theme) with odometer-style flipping score digits, chase progress ring, interactive SVG run-progress chart, wicket/stalled alerts, searchable past results, animated 8-stage pipeline journey, and a **Pipeline & Workers** tab (KPI cards, worker replicas, `batches` log with Replay, DLQ poison trigger, and live Redis event feed).
-  - **Docker / Local Mode**: Serves `frontend/` + persistent `/ws/scores` WebSocket per browser fed by Redis Pub/Sub (zero polling).
-  - **Vercel Serverless Mode**: Routes `/api/*`, `/health`, and `/metrics` to `api/index.py`, serves `frontend/` statically from Vercel CDN, and runs pipeline batches against Supabase PostgreSQL (`DATABASE_URL`).
-- **Observability (`prometheus/`, `grafana/`)**: Prometheus scrapes all 4 worker replicas (`worker:9101` via Docker Compose embedded DNS), `api:8000`, and `rabbitmq:15692` (with per-queue metrics enabled via `rabbitmq/rabbitmq.conf`) every 15s. Grafana 11.3 provisions the health dashboard and alerts (`WorkerDown`, `QueueBacklog`, `DeadLetterGrowing`).
+**Step by step in simple words:**
+1. **Collect (`ingestor`):** Every 5 minutes, our automatic collector checks both cricket APIs and the `data/inbox/` folder for CSV files. It never edits the data it gets.
+2. **Save a backup (`data/staging/`):** The exact original response is saved as a raw file and listed in the `batches` table so we always have proof of what arrived and can replay it anytime.
+3. **Stand in line (`rabbitmq`):** One ticket per raw file is placed in `batches.raw`.
+4. **Clean & save (`worker × 4`):** Four identical workers pick tickets off the line, clean the data, reject bad numbers, save clean rows into Supabase PostgreSQL, and **only check off the ticket AFTER the database confirms it is saved**.
+5. **Handle trouble (`batches.dlq`):** If a file is broken or unreadable, the worker retries up to **3 times** and then moves it into `batches.dlq` so it never blocks healthy matches.
+6. **Ring the bell (`redis` → `api` → browser):** After saving, the worker sends a quick notice through Redis. FastAPI forwards it over a live WebSocket connection straight to every open browser tab.
+7. **Watch the health (`prometheus` + `grafana`):** Every 15 seconds, Prometheus gathers health stats from all 4 workers, the API, and RabbitMQ, and Grafana draws charts and checks alerts.
 
 ---
 
-## Supabase Setup (once)
+## Where the Cricket Data Comes From
 
-The database is Supabase PostgreSQL. Every mode (Docker, local preview, Vercel) uses it as soon as `DATABASE_URL` is set. Without `DATABASE_URL`, the app uses a local SQLite file.
+| Source | What It Gives Us | Key / Limit |
+|---|---|---|
+| **CricketData API** | Live matches, runs, wickets, overs, venues, and results | Free key required — **hard limit of 100 calls per day**, tracked in the `api_budget` table so we never go over |
+| **SportScore API** | Extra live match listings and match status | No key needed — shows required *"Powered by SportScore"* link on the website |
+| **CSV Inbox Folder** (`data/inbox/*.csv`) | Past match results (date, teams, venue, winner) | Local file — unchanged files are skipped automatically so they aren't processed twice |
+| **Recorded Replay Files** (`data/inbox/recorded/`) | Saved sample matches for offline demos | Uses **0 API hits** when `ENABLE_LIVE_EXTERNAL_APIS=false` (also acts as automatic backup if an API is down) |
 
-1. Create a project at https://supabase.com (free plan is enough).
-2. Open **Project Settings → Database → Connection string** and copy the URI.
-   - For Vercel or any serverless host, use the **Transaction pooler** URI (port `6543`).
-   - For Docker Compose or `local_preview.py`, the **Session pooler** or direct URI (port `5432`) also works.
-   - Make sure the URI ends with `?sslmode=require`.
-3. Create your env file and paste the URI:
-   ```bash
-   cp .env.example .env
-   ```
-   Set `DATABASE_URL=<your Supabase URI>` in `.env`. Do not commit `.env`.
-   - `SUPABASE_PUBLISHABLE_KEY` and `SUPABASE_SECRET_KEY` in `.env` are the Supabase API keys. They are optional and do **not** replace `DATABASE_URL`. The app connects to the database through `DATABASE_URL` only.
-4. Create the tables and check the connection:
-   ```bash
-   python scripts/setup_supabase.py
-   ```
-   The app also creates missing tables on startup, so this step only confirms the link and shows row counts.
-
-Expected tables: `batches`, `api_budget`, `matches`, `score_updates`.
-
-### External API keys (proposal Section 3)
-
-- **CricketData API (key required, 100 hits/day on the free plan):** sign up at https://cricketdata.org/signup.aspx, copy the API key from the member dashboard, and set in `.env`:
-  ```bash
-  CRICKETDATA_API_KEY=<your-cricketdata-key>
-  ENABLE_LIVE_EXTERNAL_APIS=true
-  ```
-  The ingestor checks `api_budget` first and stops calling CricketData when the day reaches `CRICKETDATA_DAILY_LIMIT` (100).
-- **SportScore API (no key):** default URL is `https://sportscore.com/api/widget/matches/?sport=cricket&limit=25`. Keep `ENABLE_LIVE_EXTERNAL_APIS=true` to fetch it live. The page shows the required "Powered by SportScore" link.
-- With `ENABLE_LIVE_EXTERNAL_APIS=false` (default), the ingestor replays `data/inbox/recorded/` samples for the demo and spends no CricketData hits. Recorded replay is also used when a live call fails.
-- On Vercel, add the same variables in **Project Settings → Environment Variables**.
+> **Good to know about SportScore:** SportScore's free public widget endpoint provides match names, times, and status (like *live* or *upcoming*), but does **not** include ball-by-ball runs, wickets, or overs. So live scores come from CricketData API, live match listings/status come from SportScore, and our offline recorded sample includes full SportScore scores so both formats can be demonstrated anytime.
 
 ---
 
-## Option 1: Deploy to Vercel (Public Live Demo)
+## How the Data Is Cleaned Before You See It
 
-1. Push this repository to GitHub (or deploy directly via Vercel CLI `vercel --prod`).
-2. Import the repository in **Vercel** (`vercel.json` is pre-configured to serve `frontend/` + Python `api/index.py`).
-3. In **Vercel Project → Settings → Environment Variables**, add:
-   - `DATABASE_URL` = your Supabase PostgreSQL **Transaction Pooler** URI (e.g., `postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require`)
-   - *(Optional)* `CRICKETDATA_API_KEY` and `ENABLE_LIVE_EXTERNAL_APIS=true` (if you want live external feeds instead of recorded replay).
-4. Redeploy so the serverless function connects persistently to Supabase PostgreSQL.
+Raw internet data is messy — sometimes team names are abbreviated, timestamps use different time zones, or numbers make no sense. Our cleaning engine ([`shared/transformations.py`](shared/transformations.py)) automatically applies four rules:
 
-*(Note: Vercel runs serverless HTTP functions, so RabbitMQ, Redis, 4-worker daemons, Prometheus, and Grafana require the Docker Compose stack below for the full multi-container viva demo.)*
-
----
-
-## Option 2: Full Distributed Stack (Docker Compose + Supabase)
-
-1. Complete the Supabase Setup above (`.env` with `DATABASE_URL`).
-2. Start all containers (add `--build` only after editing code):
-   ```powershell
-   cd "D:\Live cricket Hub"
-   docker compose up --build -d
-   docker compose ps
-   ```
-3. Open dashboards (wait ~20–30s for `rabbitmq`, `redis`, and `api` to report `healthy`):
-   - **Live Match Centre + Pipeline & Workers UI**: http://localhost:8000
-   - **Grafana Health Dashboard & Alerts**: http://localhost:3000 (`admin` / `cricket-hub-admin`, under **Dashboards → Cricket Live Hub**)
-   - **Prometheus Targets & Alerts**: http://localhost:9090/targets
-   - **RabbitMQ Management UI**: http://localhost:15672 (`guest` / `guest`)
-4. Stop cleanly when finished:
-   ```powershell
-   docker compose down
-   ```
+1. **Reject impossible data:**
+   - Required fields must exist.
+   - Wickets must be between **0 and 10** (e.g., `11` wickets is rejected and logged).
+   - Balls in an over must be **1 to 6** (e.g., `17.8` overs is rejected and logged).
+2. **Tidy up & convert:**
+   - Trims extra spaces and maps nicknames to full names (e.g., `"  pak  "` → **`Pakistan`**, `"ENG"` → **`England`**).
+   - Converts cricket overs notation into total legal balls (e.g., **`16.2` overs → `98` balls**).
+   - Stores every timestamp in one shared world time (**UTC**).
+   - Automatically untangles real-world CricketData quirks where both teams are labeled `"Inning 1"` or joined with a comma (e.g., `"Uttarakhand,Baroda Inning 1"` → **`Uttarakhand`**, innings **`2`**) so no innings is ever dropped.
+3. **Block duplicates:**
+   - Every score row is uniquely identified by **(match, innings, ball count)**. If the same update arrives twice, it is ignored cleanly instead of duplicating rows.
+4. **Calculate helpful cricket stats:**
+   - **Run rate:** runs scored per over.
+   - **Required run rate:** runs per over needed to win during a 2nd-innings chase (shows `0.00` once target is reached).
+   - **Match status:** neatly grouped into `live`, `stalled`, `innings_break`, `upcoming`, or `completed`.
+   - **Wicket flag:** marks the exact ball when a wicket falls so the alert feed and chart highlight it.
 
 ---
 
-## Option 3: Local Preview Mode (Windows / Without Docker)
+## The 4 Database Tables (Where Everything Is Saved)
 
-Double-click `start_local.bat` or run:
+All data lives in **Supabase PostgreSQL** (a free cloud database). The schema is in [`db/schema.sql`](db/schema.sql):
+
+| Table Name | Simple Meaning | Key Rule |
+|---|---|---|
+| **`batches`** | Receipt book for every raw file received | Tracks source, file path, status (`staged` → `queued` → `processing` → `completed` or `dead_letter`), retries, and row counts |
+| **`api_budget`** | Daily click counter for CricketData | Guarantees we stop calling CricketData after **100 hits per day** |
+| **`matches`** | One summary card per cricket match | Stores teams, stadium/venue, format (`T20`, `ODI`, `TEST`), target, winner, and last update time |
+| **`score_updates`** | Timeline of every clean score update | Protected by **`UNIQUE (match_id, innings, legal_balls)`** — duplicates are blocked automatically using `INSERT ... ON CONFLICT DO NOTHING` |
+
+---
+
+## The 5 Big Engineering Goals (Explained Simply)
+
+These are the 5 required qualities from Section 8 of our proposal and how anyone can see them working:
+
+| Quality | Everyday Meaning | How We Built It |
+|---|---|---|
+| **1. Scaling** | More workers finish a rush of updates faster (like opening 4 checkout lanes instead of 1). | Docker Compose runs `worker × 4` sharing the `batches.raw` queue. You can switch between 1 and 4 workers in seconds. |
+| **2. Fault Tolerance** | If one worker crashes mid-job, the update isn't lost — another worker finishes it. Bad data won't crash the whole system. | Workers only confirm (*ack*) a ticket after the DB save succeeds; crashed workers auto-restart (`restart: always`); broken batches retry 3 times then move to `batches.dlq`. |
+| **3. Idempotency** | Sending the exact same score twice leaves only **one** copy — never double scores. | Unique database key `(match_id, innings, legal_balls)` with `ON CONFLICT DO NOTHING`. Replaying a batch keeps the exact same row count. |
+| **4. Decoupling** | The collector and the workers work independently — if workers pause, incoming scores wait safely in line instead of disappearing. | Raw files stay in `data/staging/` and messages wait safely inside RabbitMQ until workers start again. |
+| **5. Observability** | We don't have to guess if something is broken — live dials and alerts tell us right away. | Prometheus scrapes metrics every 15s and Grafana displays charts plus 3 alerts: **`WorkerDown`**, **`QueueBacklog`**, and **`DeadLetterGrowing`**. |
+
+---
+
+## How to Run the Project
+
+### What You Need (Option A — Full System with Docker, Recommended)
+- **Docker Desktop** installed and open (green/running)
+- A **Supabase** free database URL in your `.env` file *(already set up on the main project PC — do **not** commit `.env` to GitHub!)*
+
+### Start Everything in 2 Commands
+
+Open PowerShell in the project folder and run:
+
 ```powershell
 cd "D:\Live cricket Hub"
-python local_preview.py
+docker compose up -d
 ```
-Then open **http://127.0.0.1:8000**. Local preview uses Supabase PostgreSQL when `DATABASE_URL` is set in `.env`; without it, it uses `data/local_dev.db` (SQLite).
+
+*(Only add `--build` if you changed the code — first build downloads Python packages; later starts take just a few seconds.)*
+
+Wait about **20–30 seconds**, then check status:
+
+```powershell
+docker compose ps
+```
+
+When `cricket-rabbitmq`, `cricket-redis`, and `cricket-api` show `(healthy)` and `worker-1` through `worker-4` show `Up`, open these 4 links in your browser:
+
+| What It Opens | Link | Login |
+|---|---|---|
+| **Live Scorecard + Pipeline & Workers Tab** | http://localhost:8000 | None needed |
+| **Grafana Health Dashboard & Alerts** | http://localhost:3000 *(Dashboards → Cricket Live Hub)* | `admin` / `cricket-hub-admin` |
+| **Prometheus Health Targets & Alerts** | http://localhost:9090/targets | None needed |
+| **RabbitMQ Queues (`batches.raw` & `batches.dlq`)** | http://localhost:15672 | `guest` / `guest` |
+
+To **stop** everything cleanly when done:
+
+```powershell
+docker compose down
+```
 
 ---
 
-## Viva Demonstrations (Proposal Section 8)
+### Option B — Quick Preview Without Docker (Backup Mode)
 
-Run CLI checks with `python scripts/viva_demo.py <action>` (`scaling`, `idempotency`, `decoupling`, `dlq`, or `all`) or use the **Pipeline & Workers** tab in the UI:
+Just double-click **`start_local.bat`** (or run `python local_preview.py`) and open **http://127.0.0.1:8000**.  
+It uses Supabase PostgreSQL if `DATABASE_URL` is set in `.env`, or a local `data/local_dev.db` file if not — with a built-in 4-worker simulator.
 
-1. **Ingestor cron log (every 5 minutes)**:
+---
+
+### Option C — Fresh Setup on a New Computer (Setting Up `.env` Once)
+
+1. Copy `.env.example` to `.env`:
    ```powershell
-   docker logs --tail 20 cricket-ingestor
+   Copy-Item .env.example .env
    ```
-2. **Idempotency**: Click **Replay** twice on any completed batch row in **Pipeline & Workers**, or run:
+2. Fill in **`DATABASE_URL`** with your free Supabase PostgreSQL connection string (from Supabase → **Project Settings → Database → Connection string**, ending with `?sslmode=require`).
+   - Use port **`6543`** (*Transaction pooler*) for Vercel/serverless, or **`5432`** / **`6543`** for Docker and local preview.
+   - *(Note: `SUPABASE_PUBLISHABLE_KEY` and `SUPABASE_SECRET_KEY` are optional API keys — they do not replace `DATABASE_URL`.)*
+3. *(Optional)* Add a free **`CRICKETDATA_API_KEY`** from https://cricketdata.org/signup.aspx and set `ENABLE_LIVE_EXTERNAL_APIS=true`. Leave `ENABLE_LIVE_EXTERNAL_APIS=false` to replay the built-in demo files with **0 API hits**.
+4. Test the database connection and create the 4 tables:
    ```powershell
-   python scripts/viva_demo.py idempotency
+   python scripts/setup_supabase.py
    ```
-   `score_updates` row count stays unchanged (`UNIQUE (match_id, innings, legal_balls)` + `ON CONFLICT DO NOTHING`).
-3. **Scaling**: Compare 8-batch burst throughput with 1 worker vs 4 workers:
-   ```powershell
-   docker compose up -d --scale worker=1
-   python scripts/viva_demo.py scaling
 
-   docker compose up -d --scale worker=4
-   python scripts/viva_demo.py scaling
-   ```
-4. **Decoupling**: Stop workers, queue 4 batches, verify `queue_depth = 4` / `workers_up = 0`, then restart workers to drain to `0`:
-   ```powershell
-   docker compose stop worker
-   Invoke-RestMethod -Method Post "http://localhost:8000/api/demo/burst?count=4" | Out-Null
-   # inspect Pipeline & Workers tab or RabbitMQ :15672, then resume:
-   docker compose start worker
-   ```
-5. **Fault Tolerance & Dead-Letter Queue**:
-   - **DLQ (3 retries → `batches.dlq`)**: Click **Inject poison (3× → DLQ)** in the UI or run `python scripts/viva_demo.py dlq`.
-   - **Worker crash recovery** (triggers Docker `restart: always` immediately):
-     ```powershell
-     docker exec livecrickethub-worker-4 kill 1
-     docker compose ps worker
-     ```
-   - **Clear the synthetic poison batch after the demo** so alerts return to green:
-     ```powershell
-     docker exec cricket-rabbitmq rabbitmqctl purge_queue batches.dlq
-     ```
-6. **Observability**: Show all 6 targets `UP` in Prometheus (`:9090/targets`) and live metrics + alerts (`WorkerDown`, `QueueBacklog`, `DeadLetterGrowing`) in Grafana (`:3000`).
+---
 
-### Saving CricketData API Quota Before the Viva
-To rehearse with **0 CricketData hits**, set `ENABLE_LIVE_EXTERNAL_APIS=false` in `.env` and run `docker compose up -d ingestor` so it replays `data/inbox/recorded/` samples. Switch it back to `true` when you want live API data.
+### Option D — Deploying the Website to Vercel (Optional Public Link)
 
-### Running Tests
+This repo includes `vercel.json` and `api/index.py` so the frontend + API can be hosted publicly on Vercel:
+1. Import `https://github.com/aizahhhh/Live-Cricket-Hub` on https://vercel.com.
+2. Add `DATABASE_URL` (use the Supabase **port `6543` Transaction pooler** URI) under **Project Settings → Environment Variables**.
+3. *(Optional)* Add `CRICKETDATA_API_KEY` and `ENABLE_LIVE_EXTERNAL_APIS=true`.
+4. Deploy!
+
+*(Note: Vercel hosts serverless HTTP pages only — RabbitMQ, Redis, the 4 background workers, Prometheus, and Grafana need **Option A: Docker Compose** for the full live architecture demo.)*
+
+---
+
+## How to Present This Project to the Professor (Viva Guide)
+
+You can run every demo from the **Pipeline & Workers** tab in the browser **or** using `scripts/viva_demo.py`:
+
+| Demo | What to Do | What the Professor Will See |
+|---|---|---|
+| **Automatic 5-min Collector** | `docker logs --tail 20 cricket-ingestor` | Fresh batches staged every 5 minutes without cleaning |
+| **Live WebSocket Update** | Click **Next ball** on http://localhost:8000 | Score digits roll instantly, zero page refresh, bottom pipeline strip lights up left → right |
+| **1. Idempotency** | Click **Replay** twice on any batch in **Pipeline & Workers**, or run `python scripts/viva_demo.py idempotency` | `score_updates` row count stays **exactly the same** |
+| **2. Scaling (1 vs 4 workers)** | Run `docker compose up -d --scale worker=1` then `python scripts/viva_demo.py scaling`, then repeat with `--scale worker=4` | Compare how much faster 4 workers clear an 8-batch burst |
+| **3. Decoupling** | `docker compose stop worker`, then run `Invoke-RestMethod -Method Post "http://localhost:8000/api/demo/burst?count=4"`, then check the UI or RabbitMQ, then `docker compose start worker` | Queue depth jumps to `4` while workers are off (`0/4`), then drains to `0` once workers return |
+| **4. Fault Tolerance (DLQ)** | Click **Inject poison (3× → DLQ)** in the UI, or run `python scripts/viva_demo.py dlq` | Batch retries 3 times, moves to `batches.dlq`, and `DeadLetterGrowing` alert fires in Grafana/Prometheus |
+| **4b. Worker Crash Recovery** | `docker exec livecrickethub-worker-4 kill 1` then `docker compose ps worker` | Docker automatically restarts the crashed worker (`restart: always`) |
+| **5. Observability** | Open Prometheus (`:9090/targets`) and Grafana (`:3000`) | All 6 targets `UP`, live throughput graphs, and alert rules changing state live |
+
+**Clean up after the DLQ demo** so alerts return to green:
+
+```powershell
+docker exec cricket-rabbitmq rabbitmqctl purge_queue batches.dlq
+```
+
+**Pro tip before the viva:** If you want to practice without spending your daily 100 CricketData API calls, set `ENABLE_LIVE_EXTERNAL_APIS=false` in `.env` and run `docker compose up -d ingestor`. It replays the recorded sample files for free!
+
+**Run the automated tests anytime:**
+
 ```powershell
 python -m pytest -v
 ```
-Tests are isolated from `.env` and verify overs conversion, team normalization, multi-team `"Inning 1"` parsing, comma-joined batting cleanup, invalid row rejection, API budget capping, live/stall timestamps, idempotency, WebSocket streaming, and serverless inline mode (`11 passed`).
 
-### Group Work Division (Proposal Section 2)
+All **11 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap, live/stall timestamps, CricketData error fallback, WebSocket streaming, and serverless mode).
 
-| Member | Ownership | Viva Focus |
+---
+
+## Who Built What
+
+As divided equally in Section 2 of the proposal:
+
+| Member | What They Own | Viva Focus |
 |---|---|---|
-| **Aiza Kashif (`2025-AI-251`)** | `ingestor/`, `data/staging/`, `batches` log, RabbitMQ `batches.raw` + `batches.dlq` (`rabbitmq/`), `worker/main.py` | Scaling & Fault tolerance |
-| **Umama Ume Amen (`2025-AI-264`)** | `db/schema.sql` & `shared/db.py`, Redis Pub/Sub, `server/main.py` WebSocket, `frontend/`, `prometheus/`, `grafana/` | Idempotency & Observability |
-| **Both** | `docker-compose.yml`, `README.md`, `tests/test_pipeline.py`, `scripts/viva_demo.py` | Decoupling & Full demo |
+| **Aiza Kashif (`2025-AI-251`)** | Automatic collector (`ingestor/`), raw staging folder (`data/staging/`), `batches` log, RabbitMQ queue & dead-letter queue (`rabbitmq/`), and the 4 workers (`worker/main.py`) | **Scaling** & **Fault tolerance** |
+| **Umama Ume Amen (`2025-AI-264`)** | Supabase database (`db/schema.sql`, `shared/db.py`), Redis Pub/Sub live notifications, FastAPI WebSocket (`server/main.py`), web dashboard (`frontend/`), Prometheus (`prometheus/`), and Grafana (`grafana/`) | **Idempotency** & **Observability** |
+| **Both Together** | `docker-compose.yml`, `README.md`, `tests/test_pipeline.py`, `scripts/viva_demo.py`, and full-system testing | **Decoupling** & **Full end-to-end demo** |
 
-### Quick Notes on Real API Behavior
-- **CricketData API**: Real payloads label both teams' limited-overs entries `"Inning 1"` and sometimes comma-join the batting team (e.g., `"Uttarakhand,Baroda Inning 1"`). `shared/transformations.py` resolves sequential innings (`1`, `2`, ...) and extracts the unseen batting team so no innings is dropped and `required_run_rate` is computed accurately.
-- **SportScore API**: The free public widget endpoint provides live match listings/statuses without ball-by-ball runs/overs; recorded replay (`data/inbox/recorded/sportscore_live_sample.json`) includes full scores for offline demos.
-- **Prometheus & RabbitMQ**: `prometheus/prometheus.yml` scrapes all Compose replicas via Docker embedded DNS (`worker:9101`), and `rabbitmq/rabbitmq.conf` enables per-queue metrics (`prometheus.return_per_object_metrics = true`).
+---
+
+## Folder Guide (What Each Folder Does)
+
+| Folder / File | Plain-English Purpose |
+|---|---|
+| **`frontend/`** | The website you see (`index.html`, `styles.css`, `app.js`, plus offline `demo.js`). No build step needed. |
+| **`ingestor/`** | The automatic 5-minute collector (`run_once.py`, `crontab`, `Dockerfile`, `entrypoint.sh`). |
+| **`worker/`** | The transformation worker that cleans scores, saves to Supabase, and announces updates (`main.py`, `Dockerfile`). |
+| **`server/`** | The FastAPI server that serves the website, handles API buttons, and runs the live WebSocket (`main.py`). |
+| **`shared/`** | Reusable toolbox shared across services: settings (`config.py`), data cleaning (`transformations.py`), database (`db.py`), and RabbitMQ/Redis helpers (`messaging.py`). |
+| **`db/`** | SQL blueprint for the 4 Supabase tables (`schema.sql`). |
+| **`data/`** | Incoming CSV files & recorded samples (`data/inbox/`) and raw unmodified backups (`data/staging/`). |
+| **`rabbitmq/`** | RabbitMQ plugin and per-queue metrics config (`enabled_plugins`, `rabbitmq.conf`). |
+| **`prometheus/`** | Tells Prometheus which services to watch every 15s and defines alert rules (`prometheus.yml`, `alerts.yml`). |
+| **`grafana/`** | Pre-built Grafana dashboard, data source link, and alert rules — loads automatically on startup. |
+| **`scripts/`** | Handy helper scripts: `setup_supabase.py` (DB test) and `viva_demo.py` (runnable viva demos). |
+| **`tests/`** | 11 automated tests checking that everything works correctly (`test_pipeline.py`). |
+| **`api/` & `vercel.json`** | Entry point and routing for optional Vercel hosting. |
+| **`docs/screenshots/`** | Screenshots used in this README. |
+| **`docker-compose.yml`** | Master recipe that starts all 10 containers together with one command. |
+| **`start_local.bat` / `local_preview.py`** | One-click Windows backup mode if Docker isn't running. |
+| **`.env.example`** | Safe template showing which settings go in your private `.env` file (no real passwords inside). |
+
+---
+
+## Common Questions & Troubleshooting
+
+- **Why do some matches say "Stalled"?**  
+  If a live match hasn't received a new score update for over 5 minutes (e.g., rain delay, floodlight check, or recorded demo matches whose timestamps are older), our app flags it as **Stalled** so viewers aren't misled by frozen scores.
+- **Why does SportScore not show runs/overs for live matches?**  
+  SportScore's free public widget only returns match listings and live status — not ball-by-ball runs or overs. CricketData provides the live scores, and `data/inbox/recorded/sportscore_live_sample.json` provides full scores for offline demos.
+- **Why does `CricketData Budget` go up slowly?**  
+  The automatic collector runs every 5 minutes when `ENABLE_LIVE_EXTERNAL_APIS=true`. Once it reaches **100/100** for the day, it **stops calling CricketData automatically** until midnight UTC and replays recorded samples instead.
+- **Grafana shows "No data" right after startup?**  
+  Wait 15–30 seconds for Prometheus's first check-in, then click the refresh button at the top right of Grafana.
+- **Can I commit `.env` to GitHub?**  
+  **No!** `.env` holds private passwords/API keys and is blocked automatically by `.gitignore`. Only `.env.example` (with blanks) is stored on GitHub.
+
+---
+
+## Simple Word Glossary
+
+| Word | Simple Explanation |
+|---|---|
+| **API** | A web link that lets our program ask another website (like CricketData) for the latest cricket scores. |
+| **Batch** | One raw file saved from one check (for example, one CricketData response or one CSV spreadsheet). |
+| **Cron Job** | An automatic alarm clock inside a computer that runs a task on a schedule — here, every 5 minutes. |
+| **Queue (RabbitMQ)** | A digital waiting line so updates wait their turn safely instead of getting lost during a rush. |
+| **Dead-Letter Queue (DLQ)** | A separate "needs review" tray where broken updates go after failing 3 tries, so they don't jam the main line. |
+| **Worker** | A helper program that picks up updates from the queue, cleans them, and saves them to the database. We run 4 workers side by side. |
+| **Idempotency** | A safety rule ensuring that processing the same update twice produces the **exact same result** — no duplicate rows! |
+| **Decoupling** | Keeping the collector and workers separate with a waiting line between them, so one can pause without crashing the other. |
+| **Supabase / PostgreSQL** | Our free cloud database where all matches, scores, batch logs, and API counts are stored safely. |
+| **Redis (Pub/Sub)** | A super-fast bell system: workers announce "new score saved!", and Redis tells the web server immediately. |
+| **WebSocket** | A permanent open phone line between the server and your browser so scores appear instantly with no page refresh. |
+| **Docker / Compose** | A tool that packs each part of our project into its own tidy box (*container*) and starts all 10 boxes together with one command. |
+| **Prometheus** | The health inspector that checks every container every 15 seconds and collects live numbers. |
+| **Grafana** | The visual dashboard that turns Prometheus's numbers into easy-to-read dials, graphs, and warning lights. |

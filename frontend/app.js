@@ -99,19 +99,21 @@
 
   function renderMatches() {
     const nav = $("matches");
-    for (const m of matches.values()) {
+    const rank = m => stalled(m) ? 1 : m.status === "live" && m.score_updates.length ? 0 : m.score_updates.length ? 2 : 3;
+    const ordered = [...matches.values()].sort((a, b) => rank(a) - rank(b));
+    for (const m of ordered) {
       if (!m.score_updates.length && m.status === "completed") continue;
       let b = [...nav.children].find(x => x.dataset.id === String(m.match_id));
       if (!b) {
         b = document.createElement("button");
         b.className = "match glow"; b.dataset.id = m.match_id;
         b.onclick = () => { selected = m.match_id; hover = null; render(); };
-        nav.append(b);
       }
       const d = derive(m), [s, label] = stateOf(m);
       b.setAttribute("aria-pressed", m.match_id === selected);
       b.innerHTML = `<b>${esc(m.team_a)} v ${esc(m.team_b)}</b>
         <span class="line"><span>${d ? `<span class="mini">${+d.u.runs}/${+d.u.wickets}</span> <span class="tag">${esc(d.batting)}</span>` : "–"}</span><span class="tag" data-s="${s}">${esc(label)}</span></span>`;
+      nav.append(b);
     }
   }
 
