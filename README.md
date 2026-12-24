@@ -2,6 +2,7 @@
 
 **Live cricket scores, automatic data cleaning, and a real-time health dashboard — built for AI-239 Programming for AI at UET Lahore.**
 
+> **Live Demo (Vercel + Supabase):** https://live-cricket-hub-five.vercel.app/  
 > **Team:** Aiza Kashif (`2025-AI-251`) & Umama Ume Amen (`2025-AI-264`), Section A  
 > **Submitted to:** Sir Shabban Satti, Department of Electrical Engineering, UET Lahore  
 > **Proposal:** [Cricket_Live_Hub_Proposal.pdf](Cricket_Live_Hub_Proposal.pdf)
@@ -268,9 +269,11 @@ It uses Supabase PostgreSQL if `DATABASE_URL` is set in `.env`, or a local `data
 
 ---
 
-### Option D — Deploying the Website to Vercel (Optional Public Link)
+### Option D — Public Website on Vercel (Always Online)
 
-This repo includes `vercel.json` and `api/index.py` so the frontend + API can be hosted publicly on Vercel:
+**Live URL:** https://live-cricket-hub-five.vercel.app/
+
+This repo includes `vercel.json` and `api/index.py` so the frontend + API run publicly on Vercel backed by Supabase PostgreSQL:
 1. Import `https://github.com/aizahhhh/Live-Cricket-Hub` on https://vercel.com.
 2. Add `DATABASE_URL` (use the Supabase **port `6543` Transaction pooler** URI) under **Project Settings → Environment Variables**.
 3. *(Optional)* Add `CRICKETDATA_API_KEY` and `ENABLE_LIVE_EXTERNAL_APIS=true`.
