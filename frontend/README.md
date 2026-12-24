@@ -1,6 +1,6 @@
 # Cricket Live Hub frontend
 
-Plain HTML, CSS and JavaScript. No build step.
+Plain HTML, CSS and JavaScript. No build step. Includes two tabs: **Live Scorecard** and **Pipeline & Workers** (KPI cards, worker replicas, `batches` log with Replay, DLQ poison trigger, and live Redis event feed).
 
 ## Run
     python -m http.server 5500
@@ -15,7 +15,11 @@ On connect, send one snapshot:
      "matches":[ <match> ],
      "results":[{"date":"2026-10-20","team_a":"Pakistan","team_b":"England","venue":"Lahore","winner":"Pakistan"}]}
 
-After each processed batch, send:
+After each processed batch, the backend sends:
+
+    {"type":"event","event":{...},"snapshot":{...}}
+
+Static demo mode also supports:
 
     {"type":"match","match": <match>}
 

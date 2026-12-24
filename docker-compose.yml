@@ -9,6 +9,7 @@ services:
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
       - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
@@ -86,6 +87,7 @@ services:
       STAGING_DIR: /data/staging
       INBOX_DIR: /data/inbox
       API_PORT: "8000"
+      PROMETHEUS_URL: http://prometheus:9090
     ports:
       - "8000:8000"
     volumes:

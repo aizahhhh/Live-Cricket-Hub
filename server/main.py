@@ -12,11 +12,13 @@ import asyncio
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pika
 import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -153,6 +155,9 @@ def _process_batch_inline(item: dict[str, Any]) -> dict[str, Any]:
     raise RuntimeError(str(last_exc))
 
 
+_rmq_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
 def _query_rabbitmq_metrics() -> dict[str, Any]:
     if settings.runtime_mode == "serverless":
         counts = db.get_pipeline_stats().get("batch_counts", {})
@@ -179,12 +184,20 @@ def _query_rabbitmq_metrics() -> dict[str, Any]:
             "recent_events": recent_events[:20],
         }
 
+    now_mono = time.monotonic()
+    cached = _rmq_cache.get("data")
+    if cached is not None and (now_mono - float(_rmq_cache.get("ts", 0.0))) < 2.5:
+        return {**cached, "recent_events": recent_events[:20]}
+
     queue_depth = 0
     dlq_depth = 0
     consumers = 0
+    workers: list[dict[str, Any]] = []
     try:
         params = pika.URLParameters(settings.rabbitmq_url)
         params.socket_timeout = 2
+        params.blocked_connection_timeout = 2
+        params.connection_attempts = 1
         conn = pika.BlockingConnection(params)
         ch = conn.channel()
         q_raw = ch.queue_declare(queue=settings.rabbitmq_queue, passive=True)
@@ -196,18 +209,47 @@ def _query_rabbitmq_metrics() -> dict[str, Any]:
     except Exception:
         pass
 
-    return {
+    # Enrich with real worker replica instances from Prometheus when available.
+    try:
+        prom_url = os.getenv("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
+        resp = httpx.get(
+            f"{prom_url}/api/v1/query",
+            params={"query": 'up{job="cricket-workers"}'},
+            timeout=1.5,
+        )
+        if resp.status_code == 200:
+            res_items = resp.json().get("data", {}).get("result", [])
+            for item in res_items:
+                instance = str(item.get("metric", {}).get("instance", "worker"))
+                val = item.get("value", [0, "0"])[1]
+                workers.append(
+                    {
+                        "id": instance,
+                        "state": "up" if str(val) == "1" else "down",
+                    }
+                )
+            workers.sort(key=lambda w: w["id"])
+    except Exception:
+        pass
+
+    if not workers:
+        workers = [
+            {"id": f"worker-{i}", "state": "connected" if i <= consumers else "offline"}
+            for i in range(1, max(4, consumers) + 1)
+        ]
+
+    payload = {
         "mode": "distributed",
         "workers_up": consumers,
         "workers_target": 4,
-        "workers": [
-            {"id": f"worker-{i}", "state": "connected" if i <= consumers else "offline"}
-            for i in range(1, max(4, consumers) + 1)
-        ],
+        "workers": workers,
         "queue_depth": queue_depth,
         "dlq_depth": dlq_depth,
         "recent_events": recent_events[:20],
     }
+    _rmq_cache["ts"] = now_mono
+    _rmq_cache["data"] = payload
+    return payload
 
 
 def _refresh_prometheus_gauges(snapshot: dict[str, Any]) -> None:
@@ -224,6 +266,10 @@ def _refresh_prometheus_gauges(snapshot: dict[str, Any]) -> None:
         BATCHES_STATUS_GAUGE.labels(status=st).set(counts.get(st, 0))
 
 
+def _invalidate_rmq_cache() -> None:
+    _rmq_cache["ts"] = 0.0
+
+
 def build_full_snapshot() -> dict[str, Any]:
     _ensure_ready_sync()
     matches = db.list_matches_with_latest_scores()
@@ -232,11 +278,13 @@ def build_full_snapshot() -> dict[str, Any]:
     pipeline = _query_rabbitmq_metrics()
     results = [
         {
+            "match_id": m["match_id"],
             "date": str(m.get("last_updated", ""))[:10],
             "team_a": m["team_a"],
             "team_b": m["team_b"],
             "venue": m["venue"],
             "winner": m.get("winner") or m.get("status", ""),
+            "source_attribution": m.get("source_attribution") or "",
         }
         for m in matches
         if m.get("status") == "completed"
@@ -276,6 +324,7 @@ async def _redis_listener_loop() -> None:
                     continue
                 recent_events.insert(0, event)
                 del recent_events[40:]
+                _invalidate_rmq_cache()
                 snapshot = await asyncio.to_thread(build_full_snapshot)
                 await ws_manager.broadcast({"type": "event", "event": event, "snapshot": snapshot})
         except asyncio.CancelledError:
@@ -465,9 +514,16 @@ async def _dispatch_staged(staged_items: list[dict[str, Any]]) -> list[dict[str,
 
 
 def _resolve_replay_file(batch: dict[str, Any]) -> Path | None:
-    candidate = Path(str(batch["file_path"]))
+    raw_path = str(batch["file_path"])
+    candidate = Path(raw_path)
     if candidate.exists():
         return candidate
+    # Cross-OS fallback: batches staged on Windows store backslashes (e.g. data\staging\file.json).
+    normalized_name = Path(raw_path.replace("\\", "/")).name
+    if normalized_name:
+        in_staging = settings.staging_dir / normalized_name
+        if in_staging.exists():
+            return in_staging
     source = str(batch.get("source", ""))
     if source == "csv_inbox":
         p = settings.inbox_dir / "past_results.csv"
@@ -491,6 +547,7 @@ async def trigger_ingest() -> dict[str, Any]:
         publish=publish_rmq,
     )
     outcomes = await _dispatch_staged(staged)
+    _invalidate_rmq_cache()
     snapshot = await asyncio.to_thread(build_full_snapshot)
     return {
         "staged_count": len(staged),
@@ -541,6 +598,7 @@ async def trigger_burst(count: int = 8) -> dict[str, Any]:
         publish=(settings.runtime_mode == "distributed"),
     )
     outcomes = await _dispatch_staged(staged)
+    _invalidate_rmq_cache()
     snapshot = await asyncio.to_thread(build_full_snapshot)
     return {
         "burst_count": len(staged),
@@ -600,6 +658,7 @@ async def inject_poison_batch() -> dict[str, Any]:
         publish=(settings.runtime_mode == "distributed"),
     )
     outcomes = await _dispatch_staged([item])
+    _invalidate_rmq_cache()
     snapshot = await asyncio.to_thread(build_full_snapshot)
     return {"poison_batch": item, "outcomes": outcomes, "snapshot": snapshot}
 

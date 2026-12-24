@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +88,32 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+_POOL_LOCK = threading.Lock()
+_PG_POOLS: dict[str, Any] = {}
+
+
+def _get_pg_pool(dsn: str, max_size: int = 4) -> Any:
+    """Return a shared psycopg ConnectionPool per DSN (prepare_threshold=None for PgBouncer)."""
+    pool = _PG_POOLS.get(dsn)
+    if pool is not None:
+        return pool
+    with _POOL_LOCK:
+        pool = _PG_POOLS.get(dsn)
+        if pool is None:
+            from psycopg_pool import ConnectionPool
+
+            pool = ConnectionPool(
+                conninfo=dsn,
+                min_size=1,
+                max_size=max_size,
+                open=True,
+                kwargs={"autocommit": False, "prepare_threshold": None},
+                max_idle=180.0,
+            )
+            _PG_POOLS[dsn] = pool
+        return pool
+
+
 class DatabaseClient:
     """Unified repository supporting Supabase PostgreSQL and local SQLite."""
 
@@ -94,6 +121,7 @@ class DatabaseClient:
         self.settings = settings or get_settings()
         # Use Supabase PostgreSQL whenever DATABASE_URL is set; SQLite is only the fallback.
         self.is_sqlite = not self.settings.database_url
+        self._use_pool = (not self.is_sqlite) and self.settings.runtime_mode != "serverless"
         if not self.is_sqlite:
             import psycopg  # noqa: F401
             self._psycopg = psycopg
@@ -120,6 +148,10 @@ class DatabaseClient:
                 raise
             finally:
                 conn.close()
+        elif self._use_pool:
+            pool = _get_pg_pool(self.settings.database_url)
+            with pool.connection() as conn:
+                yield conn
         else:
             # prepare_threshold=None disables prepared statements, which Supabase's
             # transaction pooler (port 6543) does not support.
@@ -368,6 +400,8 @@ class DatabaseClient:
         inserted_count = 0
         deduplicated_count = 0
         wicket_events: list[dict[str, Any]] = []
+        scores_by_match_in_batch: set[str] = {sc.match_id for sc in score_updates}
+        new_score_ts_by_match: dict[str, datetime] = {}
 
         with self.connection() as conn:
             for match in matches:
@@ -389,7 +423,13 @@ class DatabaseClient:
                             target_runs = COALESCE(excluded.target_runs, matches.target_runs),
                             winner = COALESCE(excluded.winner, matches.winner),
                             source_attribution = COALESCE(excluded.source_attribution, matches.source_attribution),
-                            last_updated = excluded.last_updated
+                            last_updated = CASE
+                                WHEN ? = 1 AND matches.status = 'live' AND excluded.status = 'live'
+                                    THEN matches.last_updated
+                                WHEN excluded.last_updated > matches.last_updated
+                                    THEN excluded.last_updated
+                                ELSE matches.last_updated
+                            END
                         """,
                         (
                             match.match_id,
@@ -403,6 +443,7 @@ class DatabaseClient:
                             match.winner,
                             match.source_attribution,
                             _iso(match.last_updated),
+                            1 if match.match_id in scores_by_match_in_batch else 0,
                         ),
                     )
                 else:
@@ -424,7 +465,11 @@ class DatabaseClient:
                                 target_runs = COALESCE(EXCLUDED.target_runs, matches.target_runs),
                                 winner = COALESCE(EXCLUDED.winner, matches.winner),
                                 source_attribution = COALESCE(EXCLUDED.source_attribution, matches.source_attribution),
-                                last_updated = EXCLUDED.last_updated
+                                last_updated = CASE
+                                    WHEN %s AND matches.status = 'live' AND EXCLUDED.status = 'live'
+                                        THEN matches.last_updated
+                                    ELSE GREATEST(matches.last_updated, EXCLUDED.last_updated)
+                                END
                             """,
                             (
                                 match.match_id,
@@ -438,6 +483,7 @@ class DatabaseClient:
                                 match.winner,
                                 match.source_attribution,
                                 match.last_updated,
+                                match.match_id in scores_by_match_in_batch,
                             ),
                         )
 
@@ -498,6 +544,9 @@ class DatabaseClient:
 
                 if was_inserted:
                     inserted_count += 1
+                    prev_ts = new_score_ts_by_match.get(sc.match_id)
+                    if prev_ts is None or sc.observed_at > prev_ts:
+                        new_score_ts_by_match[sc.match_id] = sc.observed_at
                     if is_wicket:
                         wicket_events.append(
                             {
@@ -512,6 +561,20 @@ class DatabaseClient:
                         )
                 else:
                     deduplicated_count += 1
+
+            # Only advance last_updated on live score-bearing matches when a NEW score row landed.
+            for m_id, fresh_ts in new_score_ts_by_match.items():
+                if self.is_sqlite:
+                    conn.execute(
+                        "UPDATE matches SET last_updated = ? WHERE match_id = ? AND ? > last_updated",
+                        (_iso(fresh_ts), m_id, _iso(fresh_ts)),
+                    )
+                else:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE matches SET last_updated = GREATEST(last_updated, %s) WHERE match_id = %s",
+                            (fresh_ts, m_id),
+                        )
 
             if not self.is_sqlite:
                 conn.commit()

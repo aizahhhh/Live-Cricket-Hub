@@ -25,7 +25,7 @@ import httpx
 
 from shared.config import Settings, get_settings
 from shared.db import DatabaseClient
-from shared.messaging import publish_batch_message
+from shared.messaging import publish_batch_message, publish_batch_messages
 
 logging.basicConfig(
     level=logging.INFO,
@@ -95,6 +95,9 @@ def collect_cricketdata(
                 timeout=12.0,
             )
             resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, dict) and payload.get("status") == "failure":
+                raise RuntimeError(f"CricketData returned failure: {payload.get('reason', 'unknown')}")
             staged.append(
                 _stage_raw_bytes(
                     db,
@@ -192,9 +195,9 @@ def scan_inbox_folder(
         batch_id = f"{source}-{file_path.stem}-{content_hash}"
 
         existing = db.get_batch(batch_id)
-        if existing and archive_processed:
-            target = processed_dir / file_path.name
-            shutil.move(str(file_path), str(target))
+        if existing:
+            if archive_processed:
+                shutil.move(str(file_path), str(processed_dir / file_path.name))
             continue
 
         staged.append(
@@ -266,21 +269,37 @@ def stage_demo_sequence(
         return []
 
     staged: list[dict[str, Any]] = []
+    messages: list[dict[str, Any]] = []
     files = sorted(p for p in seq_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json")
+    should_publish_rmq = publish and cfg.runtime_mode == "distributed"
+    cfg.staging_dir.mkdir(parents=True, exist_ok=True)
     for idx in range(limit):
         file_path = files[idx % len(files)]
         raw_bytes = file_path.read_bytes()
         source = _detect_json_source(raw_bytes)
+        bid = f"{source}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+        staged_file = cfg.staging_dir / f"{bid}.json"
+        staged_file.write_bytes(raw_bytes)
+        db.record_batch_staged(batch_id=bid, source=source, file_path=str(staged_file))
+        msg = {
+            "batch_id": bid,
+            "source": source,
+            "file_path": str(staged_file),
+            "staged_at": datetime.now(timezone.utc).isoformat(),
+        }
+        messages.append(msg)
         staged.append(
-            _stage_raw_bytes(
-                db,
-                cfg,
-                source=source,
-                raw_bytes=raw_bytes,
-                extension="json",
-                publish=publish,
-            )
+            {
+                "batch_id": bid,
+                "source": source,
+                "file_path": str(staged_file),
+                "status": "queued" if should_publish_rmq else "staged",
+            }
         )
+    if should_publish_rmq and messages:
+        publish_batch_messages(messages, settings=cfg)
+        for item in staged:
+            db.update_batch_status(item["batch_id"], "queued")
     return staged
 
 

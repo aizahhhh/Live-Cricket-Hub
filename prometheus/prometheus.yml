@@ -10,7 +10,7 @@ scrape_configs:
     scrape_interval: 15s
     dns_sd_configs:
       - names:
-          - "tasks.worker"
+          - "worker"
         type: "A"
         port: 9101
         refresh_interval: 15s

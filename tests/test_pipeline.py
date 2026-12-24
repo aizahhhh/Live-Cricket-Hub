@@ -107,6 +107,8 @@ def _make_local_settings(tmp_path: Path, runtime_mode: str = "local") -> Setting
         local_db_path=tmp_path / f"{runtime_mode}.db",
         staging_dir=staging,
         inbox_dir=inbox,
+        cricketdata_api_key="",
+        enable_live_external_apis=False,
         cricketdata_daily_limit=100,
     )
 
@@ -329,3 +331,136 @@ def test_vercel_serverless_mode_inline_pipeline(monkeypatch: pytest.MonkeyPatch,
         p_json = poison.json()
         assert p_json["outcomes"][0]["type"] == "batch_dead_letter"
         assert p_json["snapshot"]["pipeline"]["dlq_depth"] >= 1
+
+
+def test_real_cricketdata_same_inning_label_and_comma_batting() -> None:
+    """Regression test for real CricAPI payloads where both teams say 'Inning 1' and join names."""
+    payload = {
+        "data": [
+            {
+                "id": "real-odi-baroda",
+                "name": "Uttarakhand vs Baroda",
+                "matchType": "odi",
+                "status": "Baroda won by 101 runs",
+                "venue": "Rajkot",
+                "dateTimeGMT": "2026-12-21T03:30:00",
+                "teams": ["Uttarakhand", "Baroda"],
+                "score": [
+                    {"r": 367, "w": 6, "o": 50, "inning": "baroda Inning 1"},
+                    {"r": 266, "w": 8, "o": 50, "inning": "Uttarakhand,Baroda Inning 1"},
+                ],
+            },
+            {
+                "id": "real-odi-chase",
+                "name": "Services vs Jharkhand",
+                "matchType": "odi",
+                "status": "Jharkhand need 40 runs",
+                "venue": "Alur",
+                "dateTimeGMT": "2026-12-21T03:30:00",
+                "teams": ["Services", "Jharkhand"],
+                "score": [
+                    {"r": 319, "w": 8, "o": 50, "inning": "Services Inning 1"},
+                    {"r": 280, "w": 3, "o": 45, "inning": "Jharkhand Inning 1"},
+                ],
+            },
+        ]
+    }
+    res = transform_raw_payload("cricketdata", json.dumps(payload))
+    assert len(res.score_updates) == 4
+    by_match: dict[str, list] = {}
+    for s in res.score_updates:
+        by_match.setdefault(s.match_id, []).append(s)
+
+    # Baroda & Uttarakhand both played 50.0 overs (300 legal balls) — neither may be dropped!
+    baroda_scores = by_match["real-odi-baroda"]
+    assert [(s.innings, s.batting, s.legal_balls) for s in baroda_scores] == [
+        (1, "Baroda", 300),
+        (2, "Uttarakhand", 300),
+    ]
+
+    # Live chase gets innings=2 and a real required_run_rate (40 needed off 30 balls = 8.0)
+    chase_scores = by_match["real-odi-chase"]
+    assert [(s.innings, s.batting) for s in chase_scores] == [
+        (1, "Services"),
+        (2, "Jharkhand"),
+    ]
+    assert chase_scores[1].required_run_rate == 8.0
+
+
+def test_unchanged_csv_inbox_not_restaged_and_live_timestamp_behavior(tmp_path: Path) -> None:
+    cfg = _make_local_settings(tmp_path)
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+
+    first_run = run_ingest_cycle(cfg, include_apis=False, include_inbox=True, archive_inbox=False, publish=False)
+    second_run = run_ingest_cycle(cfg, include_apis=False, include_inbox=True, archive_inbox=False, publish=False)
+    assert len(first_run) == 1
+    assert len(second_run) == 0
+
+    # Live CricketData match with old dateTimeGMT gets fresh timestamp on first insert,
+    # and does NOT bump last_updated on an identical re-poll (so real stalls still trigger).
+    raw_live = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "live-stall-check",
+                    "teams": ["PAK", "ENG"],
+                    "status": "Pakistan need 30 runs",
+                    "dateTimeGMT": "2026-12-20T03:30:00Z",
+                    "targetRuns": 180,
+                    "score": [
+                        {"r": 179, "w": 6, "o": 20.0, "inning": "England Inning 1"},
+                        {"r": 150, "w": 4, "o": 17.0, "inning": "Pakistan Inning 2"},
+                    ],
+                }
+            ]
+        }
+    ).encode()
+    b1 = _stage_raw_bytes(db, cfg, source="cricketdata", raw_bytes=raw_live, extension="json", publish=False)
+    process_batch_payload(db, cfg, b1, publish_event=False)
+    m1 = next(m for m in db.list_matches_with_latest_scores(stale_seconds=300) if m["match_id"] == "live-stall-check")
+    assert m1["is_stalled"] is False
+
+    # Backdate last_updated to simulate 10 minutes without a new score, then re-poll identical score.
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE matches SET last_updated = '2026-12-20T03:30:00+00:00' WHERE match_id = 'live-stall-check'"
+        )
+    b2 = _stage_raw_bytes(db, cfg, source="cricketdata", raw_bytes=raw_live, extension="json", publish=False)
+    process_batch_payload(db, cfg, b2, publish_event=False)
+    m2 = next(m for m in db.list_matches_with_latest_scores(stale_seconds=300) if m["match_id"] == "live-stall-check")
+    assert m2["is_stalled"] is True
+
+
+def test_cricketdata_json_failure_falls_back_to_recorded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = _make_local_settings(tmp_path)
+    cfg = Settings(
+        runtime_mode="local",
+        database_url="",
+        local_db_path=cfg.local_db_path,
+        staging_dir=cfg.staging_dir,
+        inbox_dir=cfg.inbox_dir,
+        cricketdata_api_key="fake-key",
+        enable_live_external_apis=True,
+        cricketdata_daily_limit=100,
+    )
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+
+    class FakeResp:
+        content = b'{"status":"failure","reason":"Blocked for 15 minutes"}'
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"status": "failure", "reason": "Blocked for 15 minutes"}
+
+    monkeypatch.setattr("ingestor.run_once.httpx.get", lambda *a, **k: FakeResp())
+    staged = run_ingest_cycle(cfg, include_apis=True, include_inbox=False, publish=False)
+    # Falls back to recorded CricketData sample + recorded SportScore sample (not failure JSON).
+    cd_batch = next(b for b in staged if b["source"] == "cricketdata")
+    body = json.loads(Path(cd_batch["file_path"]).read_text(encoding="utf-8"))
+    assert "data" in body

@@ -126,7 +126,11 @@ def process_batch_payload(
     }
 
     if publish_event and settings.runtime_mode != "local":
-        publish_redis_event(event_payload, settings=settings)
+        try:
+            publish_redis_event(event_payload, settings=settings)
+        except Exception as exc:
+            # DB write already succeeded; never retry or dead-letter solely on a Redis hiccup.
+            logger.warning("[%s] Redis publish failed for batch=%s: %s", WORKER_ID, batch_id, exc)
 
     logger.info(
         "[%s] Processed batch=%s source=%s inserted=%s dedup=%s rejected=%s wickets=%s",

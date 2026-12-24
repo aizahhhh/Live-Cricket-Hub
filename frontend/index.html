@@ -24,36 +24,131 @@
 <main class="wrap">
   <p id="demoNote" class="note" hidden>Demo replay with made-up scores and results. It runs much faster than the 5-minute ingest cycle.</p>
 
-  <nav id="matches" class="matches" aria-label="Matches"></nav>
+  <div class="tabs" role="tablist" aria-label="Views">
+    <button id="tab-scorecard" class="tab" type="button" role="tab" aria-selected="true" aria-controls="view-scorecard">Live Scorecard</button>
+    <button id="tab-pipeline" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-pipeline">Pipeline &amp; Workers</button>
+  </div>
 
-  <p id="announce" class="sr" aria-live="polite"></p>
-  <section id="board" class="board glow">
-    <p class="empty">Waiting for the first match update.</p>
-  </section>
+  <p id="actionStatus" class="status-toast" role="status" aria-live="polite" hidden></p>
 
-  <div class="split">
-    <section class="panel glow">
-      <div class="panel-head"><h2>Run progress</h2><div id="legend" class="legend"></div></div>
-      <div id="chart" class="chart"></div>
+  <div id="view-scorecard" role="tabpanel" aria-labelledby="tab-scorecard">
+    <nav id="matches" class="matches" aria-label="Matches"></nav>
+
+    <p id="announce" class="sr" aria-live="polite"></p>
+    <section id="board" class="board glow">
+      <p class="empty">Waiting for the first match update.</p>
     </section>
+
+    <div class="split">
+      <section class="panel glow">
+        <div class="panel-head"><h2>Run progress</h2><div id="legend" class="legend"></div></div>
+        <div id="chart" class="chart"></div>
+      </section>
+      <section class="panel glow">
+        <div class="panel-head"><h2>Alerts</h2></div>
+        <ol id="alerts" class="alerts"><li class="empty">Wickets and stalled matches appear here.</li></ol>
+      </section>
+    </div>
+
     <section class="panel glow">
-      <div class="panel-head"><h2>Alerts</h2></div>
-      <ol id="alerts" class="alerts"><li class="empty">Wickets and stalled matches appear here.</li></ol>
+      <div class="panel-head">
+        <h2>Past results</h2>
+        <input id="search" type="search" placeholder="Search team or venue" aria-label="Search past results">
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Date</th><th>Match</th><th>Venue</th><th>Winner</th></tr></thead>
+          <tbody id="results"></tbody>
+        </table>
+      </div>
     </section>
   </div>
 
-  <section class="panel glow">
-    <div class="panel-head">
-      <h2>Past results</h2>
-      <input id="search" type="search" placeholder="Search team or venue" aria-label="Search past results">
+  <div id="view-pipeline" role="tabpanel" aria-labelledby="tab-pipeline" hidden>
+    <section class="kpi-grid" aria-label="Pipeline health metrics">
+      <article class="kpi glow">
+        <span class="kpi-label">Workers Up</span>
+        <strong id="kpiWorkers" class="kpi-val">–</strong>
+        <span id="kpiMode" class="kpi-sub">Mode: –</span>
+      </article>
+      <article class="kpi glow">
+        <span class="kpi-label">Queue Depth</span>
+        <strong id="kpiQueue" class="kpi-val">–</strong>
+        <span class="kpi-sub">batches.raw waiting</span>
+      </article>
+      <article class="kpi glow">
+        <span class="kpi-label">Dead-Letter Queue</span>
+        <strong id="kpiDlq" class="kpi-val">–</strong>
+        <span class="kpi-sub">batches.dlq (3× failed)</span>
+      </article>
+      <article class="kpi glow">
+        <span class="kpi-label">Score Rows Stored</span>
+        <strong id="kpiRows" class="kpi-val">–</strong>
+        <span id="kpiMatches" class="kpi-sub">0 matches tracked</span>
+      </article>
+      <article class="kpi glow">
+        <span class="kpi-label">CricketData Budget</span>
+        <strong id="kpiBudget" class="kpi-val">–</strong>
+        <div class="meter" aria-hidden="true"><i id="kpiBudgetBar"></i></div>
+      </article>
+    </section>
+
+    <section class="panel glow">
+      <div class="panel-head">
+        <h2>Viva Controls &amp; Scaling</h2>
+        <span id="scaleNote" class="kpi-sub"></span>
+      </div>
+      <div class="controls-row">
+        <button id="ingestNowBtn" class="btn btn-accent" type="button">Run ingest cycle</button>
+        <button id="pipeBurstBtn" class="btn" type="button">Burst 8 batches</button>
+        <button id="poisonBtn" class="btn btn-warn" type="button">Inject poison (3× → DLQ)</button>
+        <span class="ctrl-sep" aria-hidden="true"></span>
+        <button class="btn scale-btn" type="button" data-scale="0">Pause workers (0)</button>
+        <button class="btn scale-btn" type="button" data-scale="1">1 worker</button>
+        <button class="btn scale-btn" type="button" data-scale="4">4 workers</button>
+      </div>
+    </section>
+
+    <div class="split-even">
+      <section class="panel glow">
+        <div class="panel-head"><h2>Worker Replicas</h2></div>
+        <div id="workerCards" class="worker-grid"><p class="empty">Waiting for worker status.</p></div>
+      </section>
+      <section class="panel glow">
+        <div class="panel-head"><h2>Observability Dashboards</h2></div>
+        <div id="obsLinks" class="obs-links"></div>
+      </section>
     </div>
-    <div class="table-scroll">
-      <table>
-        <thead><tr><th>Date</th><th>Match</th><th>Venue</th><th>Winner</th></tr></thead>
-        <tbody id="results"></tbody>
-      </table>
-    </div>
-  </section>
+
+    <section class="panel glow">
+      <div class="panel-head">
+        <h2>Batch Log (batches)</h2>
+        <span class="kpi-sub">Replay any batch to verify ON CONFLICT idempotency</span>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Batch ID</th>
+              <th>Source</th>
+              <th>Status</th>
+              <th>Retries</th>
+              <th>Inserted</th>
+              <th>Rejected</th>
+              <th>Updated (UTC)</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="batchesTable"><tr><td colspan="8" class="empty">No batches recorded yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel glow">
+      <div class="panel-head"><h2>Live Pipeline Events</h2></div>
+      <ol id="eventFeed" class="alerts"><li class="empty">Events published through Redis Pub/Sub appear here.</li></ol>
+    </section>
+  </div>
 
   <section class="journey">
     <div class="journey-head">

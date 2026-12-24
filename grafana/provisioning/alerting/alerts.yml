@@ -4,7 +4,7 @@ groups:
   - orgId: 1
     name: CricketLiveHubAlerts
     folder: Cricket Live Hub
-    interval: 15s
+    interval: 10s
     rules:
       - uid: cricket_worker_down
         title: WorkerDown
@@ -17,12 +17,21 @@ groups:
             datasourceUid: prometheus
             model:
               expr: count(up{job="cricket-workers"} == 1) or vector(0)
+              instant: true
               refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
           - refId: C
             datasourceUid: __expr__
             model:
               type: threshold
-              expression: A
+              expression: B
+              refId: C
               conditions:
                 - evaluator:
                     type: lt
@@ -46,12 +55,21 @@ groups:
             datasourceUid: prometheus
             model:
               expr: max(rabbitmq_queue_messages_ready{queue="batches.raw"}) or max(cricket_hub_queue_depth) or vector(0)
+              instant: true
               refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
           - refId: C
             datasourceUid: __expr__
             model:
               type: threshold
-              expression: A
+              expression: B
+              refId: C
               conditions:
                 - evaluator:
                     type: gt
@@ -75,19 +93,28 @@ groups:
             datasourceUid: prometheus
             model:
               expr: max(rabbitmq_queue_messages{queue="batches.dlq"}) or max(cricket_hub_dlq_depth) or vector(0)
+              instant: true
               refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
           - refId: C
             datasourceUid: __expr__
             model:
               type: threshold
-              expression: A
+              expression: B
+              refId: C
               conditions:
                 - evaluator:
                     type: gt
                     params: [0]
         noDataState: OK
         execErrState: Alerting
-        for: 15s
+        for: 10s
         annotations:
           summary: Dead-letter queue batches.dlq has unprocessed failed batches
         labels:

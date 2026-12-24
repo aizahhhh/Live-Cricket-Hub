@@ -4,7 +4,29 @@
   const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const overs = b => `${Math.floor(b / 6)}.${b % 6}`;
   const matches = new Map();
-  let results = [], selected = null, alerts = [], latestBatchId = null;
+  let results = [], selected = null, alerts = [], latestBatchId = null, lastSnapshot = null, runtimeInfo = null;
+  let toastTimer = null;
+
+  /* ---------- tabs & status ---------- */
+  function setActiveTab(name) {
+    const isPipe = name === "pipeline";
+    $("tab-scorecard").setAttribute("aria-selected", String(!isPipe));
+    $("tab-pipeline").setAttribute("aria-selected", String(isPipe));
+    $("view-scorecard").hidden = isPipe;
+    $("view-pipeline").hidden = !isPipe;
+    if (!isPipe && matches.size) renderChart();
+  }
+  $("tab-scorecard").onclick = () => setActiveTab("scorecard");
+  $("tab-pipeline").onclick = () => setActiveTab("pipeline");
+
+  function notify(text, kind = "ok") {
+    const el = $("actionStatus");
+    el.textContent = text;
+    el.dataset.kind = kind;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 4800);
+  }
 
   /* ---------- state ---------- */
   // Same key as the database: (innings, legal_balls). A replayed batch changes nothing.
@@ -46,7 +68,7 @@
       if (d.target && m.max_overs) {
         d.need = Math.max(0, d.target - u.runs);
         d.left = Math.max(0, m.max_overs * 6 - u.legal_balls);
-        d.rrr = u.required_run_rate ?? (d.left && d.need ? d.need / d.left * 6 : null);
+        d.rrr = u.required_run_rate ?? (d.left && d.need ? d.need / d.left * 6 : (d.need === 0 ? 0 : null));
       }
     }
     return d;
@@ -66,8 +88,9 @@
   function render() {
     checkStalls();
     if (!matches.has(selected)) {
+      const liveWithScore = [...matches.values()].find(m => m.status === "live" && m.score_updates.length > 0);
       const firstWithScore = [...matches.values()].find(m => m.score_updates.length > 0);
-      selected = firstWithScore ? firstWithScore.match_id : matches.keys().next().value;
+      selected = liveWithScore?.match_id || firstWithScore?.match_id || matches.keys().next().value;
     }
     renderMatches(); renderBoard(); renderChart(); renderAlerts();
   }
@@ -95,6 +118,7 @@
   // Digits roll like an odometer. The strip is kept between updates so CSS can animate it.
   function roll(el, value) {
     const s = String(value);
+    if (!/^\d+$/.test(s)) { el.textContent = s; return; }
     if (el.children.length !== s.length)
       el.innerHTML = [...s].map(() => `<span class="digit"><span>${[0,1,2,3,4,5,6,7,8,9].map(n => `<i>${n}</i>`).join("")}</span></span>`).join("");
     [...s].forEach((c, i) => el.children[i].firstChild.style.transform = `translateY(${-c * 10}%)`);
@@ -139,7 +163,7 @@
     q(".score").setAttribute("aria-label", `${u.runs} runs, ${u.wickets} wickets`);
     roll(q('[data-f=runs]'), +u.runs); roll(q('[data-f=wk]'), +u.wickets);
     const fig = (t, v) => `<div class="figure"><dt>${t}</dt><dd>${v}</dd></div>`;
-    q(".figures").innerHTML = fig("Overs", overs(u.legal_balls)) + fig("Run rate", Number(u.run_rate).toFixed(2)) + (d.rrr ? fig("Required rate", Number(d.rrr).toFixed(2)) : "");
+    q(".figures").innerHTML = fig("Overs", overs(u.legal_balls)) + fig("Run rate", Number(u.run_rate).toFixed(2)) + (d.rrr != null ? fig("Required rate", Number(d.rrr).toFixed(2)) : "");
     const chase = d.need !== undefined;
     q(".ring").hidden = !chase;
     if (chase) {
@@ -212,20 +236,99 @@
       || `<tr><td colspan="4" class="empty">${results.length ? "No results match that search. Try a team or city." : "No past results received yet."}</td></tr>`;
   }
 
-  function renderPipelineMeta(snap) {
+  function renderObsLinks() {
+    const host = location.hostname || "localhost";
+    const links = [
+      ["Grafana Health Dashboard", `http://${host}:3000`, "admin / cricket-hub-admin"],
+      ["Prometheus Targets & Alerts", `http://${host}:9090/targets`, "15s scrape interval"],
+      ["RabbitMQ Management", `http://${host}:15672`, "guest / guest · batches.raw & dlq"],
+      ["FastAPI Metrics", "/metrics", "Prometheus exposition"],
+    ];
+    $("obsLinks").innerHTML = links.map(([title, href, sub]) =>
+      `<a class="obs-link" href="${esc(href)}" target="_blank" rel="noopener"><b>${esc(title)}</b><small>${esc(sub)}</small></a>`
+    ).join("");
+  }
+
+  function renderPipelinePanel(snap) {
     if (!snap?.pipeline) return;
     const p = snap.pipeline, b = snap.budget || {}, s = snap.stats || {};
     $("pipelineStats").textContent =
       `Workers: ${p.workers_up}/${p.workers_target} · Queue: ${p.queue_depth} · DLQ: ${p.dlq_depth} · Rows: ${s.total_score_rows ?? 0} · API: ${b.cricketdata_hits ?? 0}/${b.daily_limit ?? 100}`;
+
+    $("kpiWorkers").textContent = `${p.workers_up}/${p.workers_target}`;
+    $("kpiWorkers").dataset.state = p.workers_up < p.workers_target ? "warn" : "ok";
+    $("kpiMode").textContent = `Mode: ${p.mode}`;
+
+    $("kpiQueue").textContent = String(p.queue_depth ?? 0);
+    $("kpiQueue").dataset.state = (p.queue_depth || 0) > 5 ? "warn" : "ok";
+
+    $("kpiDlq").textContent = String(p.dlq_depth ?? 0);
+    $("kpiDlq").dataset.state = (p.dlq_depth || 0) > 0 ? "warn" : "ok";
+
+    $("kpiRows").textContent = String(s.total_score_rows ?? 0);
+    $("kpiMatches").textContent = `${s.total_matches ?? 0} matches tracked`;
+
+    const used = Number(b.cricketdata_hits ?? 0), limit = Number(b.daily_limit ?? 100);
+    $("kpiBudget").textContent = `${used}/${limit}`;
+    $("kpiBudget").dataset.state = used >= limit ? "warn" : "ok";
+    $("kpiBudgetBar").style.width = `${Math.min(100, limit ? (used / limit) * 100 : 0)}%`;
+
+    $("scaleNote").textContent = p.mode === "distributed"
+      ? "Docker scaling: docker compose up -d --scale worker=1 or worker=4"
+      : p.mode === "local"
+        ? "Live in-process scaling enabled"
+        : "Serverless inline execution";
+
+    const workers = p.workers || [];
+    $("workerCards").innerHTML = workers.length
+      ? workers.map(w => {
+          const st = String(w.state || "unknown");
+          const badgeCls = st.startsWith("processing") ? "processing" : st;
+          return `<div class="worker-card"><b>${esc(w.id)}</b><span class="badge" data-s="${esc(badgeCls)}">${esc(st)}</span></div>`;
+        }).join("")
+      : `<p class="empty">No active workers connected.</p>`;
+
+    const batches = snap.batches || [];
+    $("batchesTable").innerHTML = batches.length
+      ? batches.map(bt => {
+          const errHtml = bt.error_message ? `<span class="err-line" title="${esc(bt.error_message)}">${esc(bt.error_message)}</span>` : "";
+          const ts = bt.updated_at ? new Date(bt.updated_at).toISOString().replace("T", " ").slice(0, 19) : "–";
+          return `<tr>
+            <td class="mono">${esc(bt.batch_id)}${errHtml}</td>
+            <td>${esc(bt.source)}</td>
+            <td><span class="badge" data-s="${esc(bt.status)}">${esc(bt.status)}</span></td>
+            <td>${+bt.retries || 0}</td>
+            <td>${+bt.records_inserted || 0}</td>
+            <td>${+bt.records_rejected || 0}</td>
+            <td class="mono">${esc(ts)}</td>
+            <td><button class="btn btn-sm" type="button" data-replay="${esc(bt.batch_id)}">Replay</button></td>
+          </tr>`;
+        }).join("")
+      : `<tr><td colspan="8" class="empty">No batches recorded yet.</td></tr>`;
+
+    const evs = snap.recent_events || p.recent_events || [];
+    $("eventFeed").innerHTML = evs.length
+      ? evs.map(ev => {
+          const isDlq = ev.type === "batch_dead_letter";
+          const txt = ev.type === "score_update"
+            ? `${ev.worker_id || "worker"} processed ${ev.batch_id}: +${ev.inserted ?? 0} rows, ${ev.deduplicated ?? 0} dedup, ${ev.rejected ?? 0} rejected`
+            : isDlq
+              ? `DLQ: ${ev.batch_id} failed ${ev.retries}× (${ev.error || "error"})`
+              : `${ev.type}: ${ev.batch_id || ev.match_ids?.join(", ") || ""}`;
+          return `<li><span class="mark${isDlq ? " stall" : ""}" aria-hidden="true">${isDlq ? "!" : "E"}</span>
+            <div>${esc(txt)}<small>${esc(ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : "")}</small></div></li>`;
+        }).join("")
+      : `<li class="empty">Events published through Redis Pub/Sub appear here.</li>`;
   }
 
   /* ---------- transport ---------- */
   function applySnapshot(snap) {
+    lastSnapshot = snap;
     (snap.matches || []).forEach(merge);
     if (snap.results) results = snap.results;
     if (Array.isArray(snap.batches) && snap.batches.length) latestBatchId = snap.batches[0].batch_id;
     renderResults();
-    renderPipelineMeta(snap);
+    renderPipelinePanel(snap);
     render();
   }
 
@@ -262,24 +365,47 @@
 
   function setConn(state, text) { $("conn").dataset.state = state; $("conn").textContent = text; }
 
+  async function callApi(url, btn, label) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch(url, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify(`${label} failed (${res.status})`, "warn");
+        return;
+      }
+      if (data.snapshot) { applySnapshot(data.snapshot); pulse(); }
+      if (data.message) notify(data.message, "ok");
+      else notify(`${label} queued.`, "ok");
+    } catch (err) {
+      notify(`${label} error: ${err.message}`, "warn");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function showBackendButtons() {
     const nextBtn = $("nextBallBtn"), burstBtn = $("burstBtn"), replayBtn = $("replayBtn");
     nextBtn.hidden = false; burstBtn.hidden = false; replayBtn.hidden = false;
 
-    const trigger = async (btn, url) => {
-      btn.disabled = true;
-      try {
-        const res = await fetch(url, { method: "POST" });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.snapshot) { applySnapshot(data.snapshot); pulse(); }
-        }
-      } finally { btn.disabled = false; }
-    };
+    nextBtn.onclick = () => callApi("/api/demo/next-ball", nextBtn, "Next ball");
+    burstBtn.onclick = () => callApi("/api/demo/burst?count=8", burstBtn, "Burst 8");
+    replayBtn.onclick = () => latestBatchId && callApi(`/api/demo/replay/${encodeURIComponent(latestBatchId)}`, replayBtn, `Replay ${latestBatchId}`);
 
-    nextBtn.onclick = () => trigger(nextBtn, "/api/demo/next-ball");
-    burstBtn.onclick = () => trigger(burstBtn, "/api/demo/burst?count=8");
-    replayBtn.onclick = () => latestBatchId && trigger(replayBtn, `/api/demo/replay/${encodeURIComponent(latestBatchId)}`);
+    $("ingestNowBtn").onclick = () => callApi("/api/demo/ingest", $("ingestNowBtn"), "Ingest cycle");
+    $("pipeBurstBtn").onclick = () => callApi("/api/demo/burst?count=8", $("pipeBurstBtn"), "Burst 8");
+    $("poisonBtn").onclick = () => callApi("/api/demo/poison", $("poisonBtn"), "Poison batch");
+
+    document.querySelectorAll(".scale-btn").forEach(btn => {
+      btn.onclick = () => callApi(`/api/demo/workers/scale?count=${btn.dataset.scale}`, btn, `Scale workers=${btn.dataset.scale}`);
+    });
+
+    $("batchesTable").onclick = e => {
+      const btn = e.target.closest?.("[data-replay]");
+      if (!btn) return;
+      const bid = btn.dataset.replay;
+      callApi(`/api/demo/replay/${encodeURIComponent(bid)}`, btn, `Replay ${bid}`);
+    };
   }
 
   let retry = 1000;
@@ -304,6 +430,7 @@
   function startStaticDemo() {
     setConn("demo", "Demo replay");
     $("demoNote").hidden = false;
+    $("scaleNote").textContent = "Offline demo mode — start Docker Compose or local_preview.py for live pipeline controls.";
     const demo = window.startDemo(handle), btn = $("pause");
     btn.hidden = false;
     btn.onclick = () => (btn.textContent = demo.toggle() ? "Resume demo" : "Pause demo");
@@ -327,7 +454,8 @@
   /* ---------- start ---------- */
   $("search").oninput = renderResults;
   renderResults();
-  new ResizeObserver(() => matches.size && renderChart()).observe($("chart"));
+  renderObsLinks();
+  new ResizeObserver(() => matches.size && !$("view-scorecard").hidden && renderChart()).observe($("chart"));
   setInterval(() => matches.size && render(), 30000);  // local clock for stall alerts; no network calls
 
   async function boot() {
@@ -339,9 +467,9 @@
     try {
       const res = await fetch("/api/config");
       if (!res.ok) throw new Error("No backend");
-      const runtime = await res.json();
+      runtimeInfo = await res.json();
       showBackendButtons();
-      if (runtime.supports_websocket) {
+      if (runtimeInfo.supports_websocket) {
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
         connect(`${proto}//${location.host}/ws/scores`);
       } else {

@@ -67,29 +67,42 @@ def connect_rabbitmq(settings: Settings, max_attempts: int = 20, delay_seconds: 
     raise RuntimeError(f"Could not connect to RabbitMQ after {max_attempts} attempts") from last_exc
 
 
+def publish_batch_messages(
+    payloads: list[dict[str, Any]],
+    settings: Settings | None = None,
+    retry_count: int = 0,
+) -> None:
+    """Publish multiple persistent batch messages over a single RabbitMQ connection."""
+    if not payloads:
+        return
+    cfg = settings or get_settings()
+    conn = connect_rabbitmq(cfg)
+    try:
+        ch = conn.channel()
+        declare_rabbitmq_topology(ch, cfg)
+        props = pika.BasicProperties(
+            delivery_mode=2,
+            content_type="application/json",
+            headers={"x-retry-count": retry_count},
+        )
+        for payload in payloads:
+            ch.basic_publish(
+                exchange=cfg.rabbitmq_exchange,
+                routing_key=cfg.rabbitmq_queue,
+                body=json.dumps(payload).encode("utf-8"),
+                properties=props,
+            )
+    finally:
+        conn.close()
+
+
 def publish_batch_message(
     payload: dict[str, Any],
     settings: Settings | None = None,
     retry_count: int = 0,
 ) -> None:
     """Publish a persistent batch message to RabbitMQ `batches.raw`."""
-    cfg = settings or get_settings()
-    conn = connect_rabbitmq(cfg)
-    try:
-        ch = conn.channel()
-        declare_rabbitmq_topology(ch, cfg)
-        ch.basic_publish(
-            exchange=cfg.rabbitmq_exchange,
-            routing_key=cfg.rabbitmq_queue,
-            body=json.dumps(payload).encode("utf-8"),
-            properties=pika.BasicProperties(
-                delivery_mode=2,
-                content_type="application/json",
-                headers={"x-retry-count": retry_count},
-            ),
-        )
-    finally:
-        conn.close()
+    publish_batch_messages([payload], settings=settings, retry_count=retry_count)
 
 
 def publish_redis_event(event: dict[str, Any], settings: Settings | None = None) -> None:

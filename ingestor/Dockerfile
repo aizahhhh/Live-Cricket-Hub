@@ -13,7 +13,6 @@ COPY ingestor /app/ingestor
 COPY ingestor/crontab /etc/cron.d/cricket-ingestor
 
 RUN chmod 0644 /etc/cron.d/cricket-ingestor \
-    && crontab /etc/cron.d/cricket-ingestor \
     && chmod +x /app/ingestor/entrypoint.sh
 
 ENTRYPOINT ["/app/ingestor/entrypoint.sh"]

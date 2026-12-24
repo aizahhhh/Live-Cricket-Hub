@@ -1,8 +1,14 @@
 #!/bin/sh
 set -e
 
-# Export container environment variables so cron jobs inherit DATABASE_URL, RABBITMQ_URL, etc.
-printenv | sed 's/^\([^=]*\)=\(.*\)$/export \1="\2"/' > /etc/container_env.sh
+# Safely export container environment variables so cron jobs inherit DATABASE_URL, RABBITMQ_URL, etc.
+python -c '
+import os, shlex
+with open("/etc/container_env.sh", "w", encoding="utf-8") as f:
+    for k, v in sorted(os.environ.items()):
+        if k and all(c.isalnum() or c == "_" for c in k):
+            f.write(f"export {k}={shlex.quote(v)}\n")
+'
 chmod 600 /etc/container_env.sh
 
 echo "[ingestor] Running initial ingest cycle on startup..."

@@ -220,11 +220,11 @@ def normalize_match_status(raw_status: str | None, winner: str | None = None) ->
     text = (raw_status or "").strip().lower()
     if not text:
         return "live"
-    if any(token in text for token in ("won by", "completed", "finished", "match over", "result", "tied", "draw")):
+    if any(token in text for token in ("won by", "completed", "finished", "match over", "result", "tied", "draw", "no result", "abandoned")):
         return "completed"
-    if any(token in text for token in ("stalled", "halt", "delayed", "rain", "inspection", "interrupted", "suspended")):
+    if any(token in text for token in ("stalled", "halt", "delayed", "rain", "inspection", "interrupted", "suspended", "stumps")):
         return "stalled"
-    if any(token in text for token in ("innings break", "break")):
+    if any(token in text for token in ("innings break", "break", "lunch", "tea")):
         return "innings_break"
     if any(token in text for token in ("upcoming", "scheduled", "not started", "fixture")):
         return "upcoming"
@@ -273,20 +273,56 @@ def _validate_score_fields(
     return runs_int, wickets_int, balls_total
 
 
-def _infer_innings_number(inning_label: str | None, index: int) -> int:
+def _infer_innings_number(
+    inning_label: str | None,
+    index: int,
+    *,
+    total_entries: int = 1,
+    prev_innings: int = 0,
+    prev_label: str | None = None,
+) -> int:
+    """Resolve sequential innings numbers even when CricAPI labels both teams 'Inning 1'.
+
+    Only bumps the innings number when the raw label differs from the previous entry,
+    so duplicate rows with the exact same label still deduplicate properly.
+    """
+    parsed: int | None = None
     if inning_label:
         m = re.search(r"(\d+)", inning_label)
         if m:
-            return int(m.group(1))
-    return index + 1
+            parsed = int(m.group(1))
+    if parsed is None:
+        return max(prev_innings + 1, index + 1)
+    norm_label = (inning_label or "").strip().lower()
+    norm_prev = (prev_label or "").strip().lower()
+    if total_entries > 1 and parsed <= prev_innings and norm_label != norm_prev:
+        return prev_innings + 1
+    return parsed
 
 
-def _infer_batting_team(inning_label: str | None) -> str | None:
+def _infer_batting_team(
+    inning_label: str | None,
+    *,
+    seen_batting: set[str] | None = None,
+) -> str | None:
+    """Extract a single batting team, handling CricAPI comma-joined labels like 'A,B Inning 1'."""
     if not inning_label:
         return None
-    cleaned = re.sub(r"\s*inning(?:s)?\s*\d*.*$", "", str(inning_label).strip(), flags=re.IGNORECASE)
-    normalized = normalize_team_name(cleaned)
-    return normalized or None
+    cleaned = re.sub(
+        r"\s*inning(?:s)?\s*\d*.*$", "", str(inning_label).strip(), flags=re.IGNORECASE
+    )
+    if not cleaned:
+        return None
+    if "," in cleaned:
+        candidates = [normalize_team_name(part) for part in cleaned.split(",") if part.strip()]
+        if seen_batting:
+            unseen = [c for c in candidates if c and c not in seen_batting]
+            if unseen:
+                return unseen[0]
+        for c in reversed(candidates):
+            if c:
+                return c
+    return normalize_team_name(cleaned) or None
 
 
 def _detect_format(raw_match: dict[str, Any]) -> str:
@@ -381,7 +417,14 @@ def _transform_cricketdata(payload: dict[str, Any], result: TransformationResult
         match_format = _detect_format(item)
         winner = normalize_team_name(item.get("winner")) if item.get("winner") else _extract_winner_from_status(raw_status)
         status = normalize_match_status(raw_status, winner=winner)
-        observed_at = parse_utc_timestamp(item.get("dateTimeGMT") or item.get("observed_at"))
+        has_explicit_observed = bool(item.get("observed_at"))
+        source_ts = parse_utc_timestamp(item.get("observed_at") or item.get("dateTimeGMT"))
+        now_utc = datetime.now(timezone.utc)
+        # CricketData's dateTimeGMT is the match start time, not when the score changed.
+        # For live matches without an explicit observed_at, stamp newly arriving updates
+        # with ingestion time UTC so active matches don't falsely appear stalled.
+        # (Unchanged re-polls are ignored by DB ON CONFLICT, so truly idle matches still stall.)
+        observed_at = source_ts if (has_explicit_observed or status != "live") else now_utc
 
         score_list = item.get("score") or []
         target_runs = int(item["targetRuns"]) if item.get("targetRuns") is not None else None
@@ -408,6 +451,9 @@ def _transform_cricketdata(payload: dict[str, Any], result: TransformationResult
             _reject(result, idx, item, "Invalid 'score' field (expected list)")
             continue
 
+        prev_innings = 0
+        prev_label: str | None = None
+        seen_batting: set[str] = set()
         for s_idx, score_item in enumerate(score_list):
             if not isinstance(score_item, dict):
                 _reject(result, f"{idx}.{s_idx}", score_item, "Score item is not an object")
@@ -425,8 +471,22 @@ def _transform_cricketdata(payload: dict[str, Any], result: TransformationResult
                 _reject(result, f"{idx}.{s_idx}", score_item, str(exc))
                 continue
 
-            innings = _infer_innings_number(score_item.get("inning"), s_idx)
-            batting = _infer_batting_team(score_item.get("inning")) or team_a
+            raw_label = score_item.get("inning")
+            innings = _infer_innings_number(
+                raw_label,
+                s_idx,
+                total_entries=len(score_list),
+                prev_innings=prev_innings,
+                prev_label=prev_label,
+            )
+            prev_innings = innings
+            prev_label = raw_label
+            batting = (
+                _infer_batting_team(raw_label, seen_batting=seen_batting)
+                or (team_b if innings == 2 else team_a)
+            )
+            if batting:
+                seen_batting.add(batting)
             dedupe_key = (match_id, innings, legal_balls)
             if dedupe_key in seen_scores:
                 result.deduplicated_in_batch += 1
