@@ -1,10 +1,13 @@
 .git
+.cloud-attachments
 .env
 .venv
 venv
 __pycache__
 .pytest_cache
 data/local_dev.db
+data/local_dev.db-shm
+data/local_dev.db-wal
 data/staging/*.json
 data/staging/*.csv
 data/inbox/processed

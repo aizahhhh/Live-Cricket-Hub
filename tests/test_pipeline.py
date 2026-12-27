@@ -304,13 +304,21 @@ def test_vercel_serverless_mode_inline_pipeline(monkeypatch: pytest.MonkeyPatch,
     with TestClient(vercel_entry.app) as client:
         cfg_res = client.get("/api/config")
         assert cfg_res.status_code == 200
-        assert cfg_res.json()["supports_websocket"] is False
-        assert cfg_res.json()["runtime_mode"] == "serverless"
+        cfg_json = cfg_res.json()
+        assert cfg_json["supports_websocket"] is False
+        assert cfg_json["runtime_mode"] == "serverless"
+        assert cfg_json["is_fallback"] is True
+        assert cfg_json["uses_rabbitmq"] is False
+        assert cfg_json["uses_redis"] is False
+        assert cfg_json["staging_persistent"] is False
+        assert "backend_url" in cfg_json
 
         snap = client.get("/api/snapshot")
         assert snap.status_code == 200
         data = snap.json()
         assert len(data["matches"]) >= 3
+        assert data["pipeline"]["is_fallback"] is True
+        assert data["pipeline"]["workers_up"] == 0
         initial_rows = data["stats"]["total_score_rows"]
 
         next_ball = client.post("/api/demo/next-ball")
@@ -461,6 +469,110 @@ def test_cricketdata_json_failure_falls_back_to_recorded(
     monkeypatch.setattr("ingestor.run_once.httpx.get", lambda *a, **k: FakeResp())
     staged = run_ingest_cycle(cfg, include_apis=True, include_inbox=False, publish=False)
     # Falls back to recorded CricketData sample + recorded SportScore sample (not failure JSON).
-    cd_batch = next(b for b in staged if b["source"] == "cricketdata")
+    cd_batch = next(b for b in staged if b["source"] == "cricketdata_recorded")
     body = json.loads(Path(cd_batch["file_path"]).read_text(encoding="utf-8"))
     assert "data" in body
+
+
+def test_distributed_mode_requires_postgresql_url() -> None:
+    cfg = Settings(runtime_mode="distributed", database_url="")
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        DatabaseClient(cfg)
+    with pytest.raises(ValueError, match="postgres"):
+        DatabaseClient(Settings(runtime_mode="distributed", database_url="sqlite:///tmp/nope.db"))
+
+
+def test_source_attribution_labels_live_recorded_demo_and_historical() -> None:
+    cd_payload = json.dumps({"data": [{"id": "m1", "teams": ["PAK", "ENG"], "status": "live", "score": []}]})
+    assert transform_raw_payload("cricketdata", cd_payload).matches[0].source_attribution == "CricketData API"
+    assert "recorded" in transform_raw_payload("cricketdata_recorded", cd_payload).matches[0].source_attribution.lower()
+    assert "demo" in transform_raw_payload("cricketdata_demo", cd_payload).matches[0].source_attribution.lower()
+
+    ss_payload = json.dumps({"attribution": "Powered by SportScore API", "matches": [{"id": "m2", "home": "PAK", "away": "ENG", "status": "live"}]})
+    assert transform_raw_payload("sportscore_recorded", ss_payload).matches[0].source_attribution == "Powered by SportScore API (recorded sample)"
+
+    csv_raw = "date,team_a,team_b,venue,winner\n2026-10-20,PAK,eng,Lahore,Pakistan\n"
+    assert "historical" in transform_raw_payload("csv_inbox", csv_raw).matches[0].source_attribution.lower()
+
+
+def test_worker_manual_ack_three_retries_and_dlq(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import worker.main as worker_main
+
+    cfg = _make_local_settings(tmp_path, runtime_mode="local")
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+    db.record_batch_staged("poison-1", "cricketdata_demo", str(tmp_path / "missing.json"))
+
+    acked: list[int] = []
+    nacked: list[tuple[int, bool]] = []
+    republished: list[dict] = []
+
+    class FakeMethod:
+        def __init__(self, tag: int) -> None:
+            self.delivery_tag = tag
+
+    class FakeProps:
+        def __init__(self, headers: dict | None = None) -> None:
+            self.headers = headers or {}
+
+    class FakeChannel:
+        def basic_qos(self, prefetch_count: int) -> None:
+            assert prefetch_count == 1
+
+        def basic_publish(self, exchange: str, routing_key: str, body: bytes, properties) -> None:
+            republished.append({"body": body, "headers": dict(properties.headers or {})})
+
+        def basic_ack(self, delivery_tag: int) -> None:
+            acked.append(delivery_tag)
+
+        def basic_nack(self, delivery_tag: int, requeue: bool) -> None:
+            nacked.append((delivery_tag, requeue))
+
+        def basic_consume(self, queue: str, on_message_callback, auto_ack: bool) -> None:
+            assert auto_ack is False
+            body = json.dumps({"batch_id": "poison-1", "source": "cricketdata_demo", "file_path": str(tmp_path / "missing.json")}).encode()
+            # Attempt 1 -> republish with x-retry-count=1 + ack original
+            on_message_callback(self, FakeMethod(1), FakeProps({"x-retry-count": 0}), body)
+            # Attempt 2 -> republish with x-retry-count=2 + ack original
+            on_message_callback(self, FakeMethod(2), FakeProps(republished[-1]["headers"]), body)
+            # Attempt 3 -> basic_nack(requeue=False) to DLX -> batches.dlq
+            on_message_callback(self, FakeMethod(3), FakeProps(republished[-1]["headers"]), body)
+
+    class FakeConn:
+        is_open = False
+
+        def channel(self) -> FakeChannel:
+            return FakeChannel()
+
+        def close(self) -> None:
+            pass
+
+    def fake_signal(_sig, _handler) -> None:
+        return None
+
+    monkeypatch.setattr(worker_main, "get_settings", lambda: cfg)
+    monkeypatch.setattr(worker_main, "start_http_server", lambda _port: None)
+    monkeypatch.setattr(worker_main, "declare_rabbitmq_topology", lambda _ch, _cfg: None)
+    monkeypatch.setattr(worker_main, "publish_redis_event", lambda _ev, settings=None: None)
+    monkeypatch.setattr(worker_main, "connect_rabbitmq", lambda _cfg: FakeConn())
+    monkeypatch.setattr(worker_main.signal, "signal", fake_signal)
+
+    orig_consume = FakeChannel.basic_consume
+
+    def consume_and_stop(self, queue: str, on_message_callback, auto_ack: bool) -> None:
+        orig_consume(self, queue, on_message_callback, auto_ack)
+        raise RuntimeError("stop test loop")
+
+    monkeypatch.setattr(FakeChannel, "basic_consume", consume_and_stop)
+    monkeypatch.setattr(worker_main.time, "sleep", lambda _s: (_ for _ in ()).throw(SystemExit(0)))
+
+    with pytest.raises(SystemExit):
+        worker_main.run_worker()
+
+    assert [m["headers"]["x-retry-count"] for m in republished] == [1, 2]
+    assert acked == [1, 2]
+    assert nacked == [(3, False)]
+    batch = db.get_batch("poison-1")
+    assert batch is not None
+    assert batch["status"] == "dead_letter"
+    assert batch["retries"] == 3

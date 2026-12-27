@@ -53,16 +53,21 @@ def _stage_raw_bytes(
     db.record_batch_staged(batch_id=bid, source=source, file_path=str(staged_file))
     should_publish_rmq = publish and settings.runtime_mode == "distributed"
     if should_publish_rmq:
-        publish_batch_message(
-            {
-                "batch_id": bid,
-                "source": source,
-                "file_path": str(staged_file),
-                "staged_at": datetime.now(timezone.utc).isoformat(),
-            },
-            settings=settings,
-        )
+        # Mark queued before publishing so a fast worker cannot have 'completed' overwritten.
         db.update_batch_status(bid, "queued")
+        try:
+            publish_batch_message(
+                {
+                    "batch_id": bid,
+                    "source": source,
+                    "file_path": str(staged_file),
+                    "staged_at": datetime.now(timezone.utc).isoformat(),
+                },
+                settings=settings,
+            )
+        except Exception:
+            db.update_batch_status(bid, "staged")
+            raise
 
     logger.info("Staged batch %s from source=%s -> %s", bid, source, staged_file)
     return {
@@ -120,7 +125,7 @@ def collect_cricketdata(
             _stage_raw_bytes(
                 db,
                 settings,
-                source="cricketdata",
+                source="cricketdata_recorded",
                 raw_bytes=recorded.read_bytes(),
                 extension="json",
                 publish=publish,
@@ -158,7 +163,7 @@ def collect_sportscore(
             _stage_raw_bytes(
                 db,
                 settings,
-                source="sportscore",
+                source="sportscore_recorded",
                 raw_bytes=recorded.read_bytes(),
                 extension="json",
                 publish=publish,
@@ -276,7 +281,8 @@ def stage_demo_sequence(
     for idx in range(limit):
         file_path = files[idx % len(files)]
         raw_bytes = file_path.read_bytes()
-        source = _detect_json_source(raw_bytes)
+        base_source = _detect_json_source(raw_bytes)
+        source = base_source if base_source.endswith("_demo") else f"{base_source}_demo"
         bid = f"{source}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
         staged_file = cfg.staging_dir / f"{bid}.json"
         staged_file.write_bytes(raw_bytes)
@@ -297,9 +303,14 @@ def stage_demo_sequence(
             }
         )
     if should_publish_rmq and messages:
-        publish_batch_messages(messages, settings=cfg)
         for item in staged:
             db.update_batch_status(item["batch_id"], "queued")
+        try:
+            publish_batch_messages(messages, settings=cfg)
+        except Exception:
+            for item in staged:
+                db.update_batch_status(item["batch_id"], "staged")
+            raise
     return staged
 
 

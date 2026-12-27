@@ -370,19 +370,28 @@ def transform_raw_payload(source: str, raw_content: str | bytes) -> Transformati
     if isinstance(payload, dict) and payload.get("force_fail") is True:
         raise RuntimeError(payload.get("reason", "Simulated poison batch failure"))
 
-    if source == "cricketdata" or (isinstance(payload, dict) and "data" in payload and isinstance(payload["data"], list)):
-        return _transform_cricketdata(payload, result)
+    if source.startswith("cricketdata") or (isinstance(payload, dict) and "data" in payload and isinstance(payload["data"], list)):
+        return _transform_cricketdata(payload, result, source=source)
 
-    if source == "sportscore" or (isinstance(payload, dict) and ("matches" in payload or "home" in payload)):
-        return _transform_sportscore(payload, result)
+    if source.startswith("sportscore") or (isinstance(payload, dict) and ("matches" in payload or "home" in payload)):
+        return _transform_sportscore(payload, result, source=source)
 
     raise ValueError(f"Unsupported payload schema for source={source}")
 
 
-def _transform_cricketdata(payload: dict[str, Any], result: TransformationResult) -> TransformationResult:
+def _transform_cricketdata(
+    payload: dict[str, Any], result: TransformationResult, *, source: str = "cricketdata"
+) -> TransformationResult:
     matches_raw = payload.get("data")
     if not isinstance(matches_raw, list):
         raise ValueError("CricketData payload missing 'data' list")
+
+    if source.endswith("_demo"):
+        attribution = "CricketData (recorded demo sequence)"
+    elif source.endswith("_recorded"):
+        attribution = "CricketData API (recorded sample)"
+    else:
+        attribution = "CricketData API"
 
     seen_scores: set[tuple[str, int, int]] = set()
     matches_by_id: dict[str, CleanMatchRecord] = {}
@@ -443,7 +452,7 @@ def _transform_cricketdata(payload: dict[str, Any], result: TransformationResult
             match_format=match_format,
             target_runs=target_runs,
             winner=winner,
-            source_attribution="CricketData API",
+            source_attribution=attribution,
             last_updated=observed_at,
         )
 
@@ -539,8 +548,16 @@ def _sportscore_match_id(item: dict[str, Any], home: str, away: str) -> str:
     return fallback.replace("csv-", "sportscore-", 1)
 
 
-def _transform_sportscore(payload: dict[str, Any], result: TransformationResult) -> TransformationResult:
-    attribution = str(payload.get("attribution") or "Powered by SportScore").strip()
+def _transform_sportscore(
+    payload: dict[str, Any], result: TransformationResult, *, source: str = "sportscore"
+) -> TransformationResult:
+    raw_attr = str(payload.get("attribution") or "Powered by SportScore").strip()
+    if source.endswith("_demo") and "demo" not in raw_attr.lower():
+        attribution = f"{raw_attr} (demo sequence)"
+    elif source.endswith("_recorded") and "recorded" not in raw_attr.lower():
+        attribution = f"{raw_attr} (recorded sample)"
+    else:
+        attribution = raw_attr
     raw_matches = payload.get("matches") if "matches" in payload else [payload]
     if not isinstance(raw_matches, list):
         raise ValueError("SportScore payload missing valid 'matches' array")
@@ -670,7 +687,7 @@ def _transform_csv_text(csv_text: str, result: TransformationResult) -> Transfor
                 match_format="T20",
                 target_runs=None,
                 winner=winner,
-                source_attribution="CSV Inbox Archive",
+                source_attribution="CSV Inbox Archive (historical)",
                 last_updated=observed_at,
             )
         )

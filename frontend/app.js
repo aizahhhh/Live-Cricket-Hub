@@ -5,7 +5,18 @@
   const overs = b => `${Math.floor(b / 6)}.${b % 6}`;
   const matches = new Map();
   let results = [], selected = null, alerts = [], latestBatchId = null, lastSnapshot = null, runtimeInfo = null;
+  let apiBase = "";
   let toastTimer = null;
+  const apiUrl = path => `${apiBase}${path}`;
+  const isRecordedMatch = m => /recorded|demo/i.test(m?.source_attribution || "");
+  function normalizeBackendUrl(raw) {
+    if (!raw) return "";
+    try {
+      const u = new URL(String(raw).trim());
+      if (!["http:", "https:"].includes(u.protocol)) return "";
+      return u.origin + u.pathname.replace(/\/+$/, "");
+    } catch { return ""; }
+  }
 
   /* ---------- tabs & status ---------- */
   function setActiveTab(name) {
@@ -95,7 +106,9 @@
     renderMatches(); renderBoard(); renderChart(); renderAlerts();
   }
 
-  const stateOf = m => stalled(m) ? ["stalled", "Stalled"] : m.status === "live" ? ["live", "Live"] : ["done", m.winner ? `${m.winner} won` : m.status];
+  const stateOf = m => stalled(m) ? ["stalled", isRecordedMatch(m) ? "Stalled (recorded)" : "Stalled"]
+    : m.status === "live" ? (isRecordedMatch(m) ? ["stalled", "Recorded"] : ["live", "Live"])
+    : ["done", m.winner ? `${m.winner} won` : m.status];
 
   function renderMatches() {
     const nav = $("matches");
@@ -157,9 +170,11 @@
     }
     const q = s => box.querySelector(s);
     q("h1").textContent = m.name;
-    q('[data-f=venue]').textContent = m.venue;
+    q('[data-f=venue]').textContent = m.source_attribution ? `${m.venue} · ${m.source_attribution}` : m.venue;
     q(".chip").dataset.s = state;
-    q(".chip").textContent = state === "stalled" ? "Stalled, showing last score" : state === "done" ? (m.winner ? `${m.winner} won` : "Finished")
+    q(".chip").textContent = state === "stalled"
+      ? (isRecordedMatch(m) && m.status === "live" ? "Recorded sample (not live feed)" : "Stalled, showing last score")
+      : state === "done" ? (m.winner ? `${m.winner} won` : "Finished")
       : "Live, updated " + new Date(m.last_updated).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     q(".batting").textContent = d.batting;
     q(".score").setAttribute("aria-label", `${u.runs} runs, ${u.wickets} wickets`);
@@ -234,17 +249,29 @@
   function renderResults() {
     const q = $("search").value.trim().toLowerCase();
     const rows = results.filter(r => `${r.team_a} ${r.team_b} ${r.venue}`.toLowerCase().includes(q));
-    $("results").innerHTML = rows.map(r => `<tr><td>${esc(r.date)}</td><td>${esc(r.team_a)} v ${esc(r.team_b)}</td><td>${esc(r.venue)}</td><td><b>${esc(r.winner)}</b></td></tr>`).join("")
+    $("results").innerHTML = rows.map(r => {
+      const attr = r.source_attribution ? ` <small class="kpi-sub">(${esc(r.source_attribution)})</small>` : "";
+      return `<tr><td>${esc(r.date)}</td><td>${esc(r.team_a)} v ${esc(r.team_b)}</td><td>${esc(r.venue)}</td><td><b>${esc(r.winner)}</b>${attr}</td></tr>`;
+    }).join("")
       || `<tr><td colspan="4" class="empty">${results.length ? "No results match that search. Try a team or city." : "No past results received yet."}</td></tr>`;
   }
 
   function renderObsLinks() {
-    const host = location.hostname || "localhost";
+    if (runtimeInfo?.runtime_mode === "serverless" && !apiBase) {
+      $("obsLinks").innerHTML = [
+        ["Grafana Health Dashboard", "Docker Compose only — set BACKEND_API_URL"],
+        ["Prometheus Targets & Alerts", "Docker Compose only — set BACKEND_API_URL"],
+        ["RabbitMQ Management", "Docker Compose only — not available on Vercel"],
+      ].map(([title, sub]) => `<div class="obs-link"><b>${esc(title)}</b><small>${esc(sub)}</small></div>`).join("")
+        + `<a class="obs-link" href="/metrics" target="_blank" rel="noopener"><b>Serverless API Metrics</b><small>Fallback exposition (no workers)</small></a>`;
+      return;
+    }
+    const host = apiBase ? new URL(apiBase).hostname : (location.hostname || "localhost");
     const links = [
       ["Grafana Health Dashboard", `http://${host}:3000`, "admin / cricket-hub-admin"],
       ["Prometheus Targets & Alerts", `http://${host}:9090/targets`, "15s scrape interval"],
       ["RabbitMQ Management", `http://${host}:15672`, "guest / guest · batches.raw & dlq"],
-      ["FastAPI Metrics", "/metrics", "Prometheus exposition"],
+      ["FastAPI Metrics", apiUrl("/metrics"), "Prometheus exposition"],
     ];
     $("obsLinks").innerHTML = links.map(([title, href, sub]) =>
       `<a class="obs-link" href="${esc(href)}" target="_blank" rel="noopener"><b>${esc(title)}</b><small>${esc(sub)}</small></a>`
@@ -254,12 +281,19 @@
   function renderPipelinePanel(snap) {
     if (!snap?.pipeline) return;
     const p = snap.pipeline, b = snap.budget || {}, s = snap.stats || {};
+    const isServerless = p.mode === "serverless";
+    const isLocal = p.mode === "local";
+    const workersLabel = isServerless ? "Inline" : `${p.workers_up}/${p.workers_target}`;
     $("pipelineStats").textContent =
-      `Workers: ${p.workers_up}/${p.workers_target} · Queue: ${p.queue_depth} · DLQ: ${p.dlq_depth} · Rows: ${s.total_score_rows ?? 0} · API: ${b.cricketdata_hits ?? 0}/${b.daily_limit ?? 100}`;
+      `${isServerless ? "Mode: Serverless fallback" : isLocal ? `Simulated workers: ${workersLabel}` : `Workers: ${workersLabel}`} · Queue: ${p.queue_depth} · DLQ: ${p.dlq_depth} · Rows: ${s.total_score_rows ?? 0} · API: ${b.cricketdata_hits ?? 0}/${b.daily_limit ?? 100}`;
 
-    $("kpiWorkers").textContent = `${p.workers_up}/${p.workers_target}`;
-    $("kpiWorkers").dataset.state = p.workers_up < p.workers_target ? "warn" : "ok";
-    $("kpiMode").textContent = `Mode: ${p.mode}`;
+    $("kpiWorkers").textContent = workersLabel;
+    $("kpiWorkers").dataset.state = (isServerless || isLocal || p.workers_up < p.workers_target) ? "warn" : "ok";
+    $("kpiMode").textContent = isServerless
+      ? "Fallback · Not RabbitMQ"
+      : isLocal
+        ? "Fallback · Simulated (not RabbitMQ)"
+        : `Mode: ${p.mode}`;
 
     $("kpiQueue").textContent = String(p.queue_depth ?? 0);
     $("kpiQueue").dataset.state = (p.queue_depth || 0) > 5 ? "warn" : "ok";
@@ -278,8 +312,8 @@
     $("scaleNote").textContent = p.mode === "distributed"
       ? "Docker scaling: docker compose up -d --scale worker=1 or worker=4"
       : p.mode === "local"
-        ? "Live in-process scaling enabled"
-        : "Serverless inline execution";
+        ? "Simulated in-process task scaling (not Docker/RabbitMQ)"
+        : "Serverless fallback — no RabbitMQ workers. Set BACKEND_API_URL for distributed scaling.";
 
     const workers = p.workers || [];
     $("workerCards").innerHTML = workers.length
@@ -320,7 +354,7 @@
           return `<li><span class="mark${isDlq ? " stall" : ""}" aria-hidden="true">${isDlq ? "!" : "E"}</span>
             <div>${esc(txt)}<small>${esc(ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : "")}</small></div></li>`;
         }).join("")
-      : `<li class="empty">Events published through Redis Pub/Sub appear here.</li>`;
+      : `<li class="empty">${isServerless ? "Inline fallback events (not Redis Pub/Sub)." : isLocal ? "Simulated in-process events (not Redis Pub/Sub)." : "Events published through Redis Pub/Sub appear here."}</li>`;
   }
 
   /* ---------- transport ---------- */
@@ -370,7 +404,7 @@
   async function callApi(url, btn, label) {
     if (btn) btn.disabled = true;
     try {
-      const res = await fetch(url, { method: "POST" });
+      const res = await fetch(apiUrl(url), { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         notify(`${label} failed (${res.status})`, "warn");
@@ -413,7 +447,11 @@
   let retry = 1000;
   function connect(wsUrl) {
     const ws = new WebSocket(wsUrl);
-    ws.onopen = () => { retry = 1000; setConn("live", "Connected · WS"); };
+    ws.onopen = () => {
+      retry = 1000;
+      if (runtimeInfo?.runtime_mode === "local") setConn("demo", "Local fallback · Simulated WS");
+      else setConn("live", "Connected · WS");
+    };
     ws.onmessage = e => { try { handle(JSON.parse(e.data)); } catch (err) { console.error("Bad message", err); } };
     ws.onclose = () => {
       setConn("down", `Disconnected. Retrying in ${retry / 1000}s`);
@@ -423,7 +461,7 @@
   }
 
   async function fetchSnapshotOnce() {
-    const res = await fetch("/api/snapshot");
+    const res = await fetch(apiUrl("/api/snapshot"));
     if (!res.ok) throw new Error("Snapshot fetch failed");
     const snap = await res.json();
     applySnapshot(snap);
@@ -460,22 +498,61 @@
   new ResizeObserver(() => matches.size && !$("view-scorecard").hidden && renderChart()).observe($("chart"));
   setInterval(() => matches.size && render(), 30000);  // local clock for stall alerts; no network calls
 
+  function applyRuntimeNotice(info) {
+    const note = $("demoNote");
+    if (!info) return;
+    if (info.runtime_mode === "serverless") {
+      note.textContent = "Serverless fallback mode (Vercel): HTTP polling every 20s, inline batch processing, and ephemeral /tmp staging — not RabbitMQ workers, Redis, or WebSockets. Configure BACKEND_API_URL to connect to the distributed Docker Compose backend.";
+      note.hidden = false;
+    } else if (info.runtime_mode === "local") {
+      const dbNote = info.database_backend === "sqlite" ? " SQLite fallback active (not PostgreSQL)." : " Connected to PostgreSQL.";
+      note.textContent = "Local fallback mode: in-process simulated queue and async tasks (not RabbitMQ/Redis)." + dbNote;
+      note.hidden = false;
+    } else if (info.database_backend === "sqlite") {
+      note.textContent = "Warning: SQLite fallback is active instead of PostgreSQL.";
+      note.hidden = false;
+    } else {
+      note.hidden = true;
+    }
+  }
+
   async function boot() {
     if (cfg.wsUrl && cfg.wsUrl !== "auto") {
+      apiBase = normalizeBackendUrl(cfg.backendUrl);
+      renderObsLinks();
       showBackendButtons();
       connect(cfg.wsUrl);
       return;
     }
     try {
-      const res = await fetch("/api/config");
-      if (!res.ok) throw new Error("No backend");
-      runtimeInfo = await res.json();
+      const preset = normalizeBackendUrl(cfg.backendUrl);
+      if (preset) {
+        apiBase = preset;
+        const remoteRes = await fetch(apiUrl("/api/config"));
+        if (!remoteRes.ok) throw new Error("Configured backend unreachable");
+        runtimeInfo = await remoteRes.json();
+      } else {
+        const res = await fetch("/api/config");
+        if (!res.ok) throw new Error("No backend");
+        runtimeInfo = await res.json();
+        const envBackend = normalizeBackendUrl(runtimeInfo.backend_url);
+        if (envBackend && envBackend !== location.origin) {
+          apiBase = envBackend;
+          const remoteRes = await fetch(apiUrl("/api/config"));
+          if (remoteRes.ok) runtimeInfo = await remoteRes.json();
+          else apiBase = "";
+        }
+      }
+      renderObsLinks();
+      applyRuntimeNotice(runtimeInfo);
       showBackendButtons();
       if (runtimeInfo.supports_websocket) {
-        const proto = location.protocol === "https:" ? "wss:" : "ws:";
-        connect(`${proto}//${location.host}/ws/scores`);
+        const target = apiBase ? new URL(apiBase) : location;
+        const proto = target.protocol === "https:" ? "wss:" : "ws:";
+        const basePath = apiBase ? target.pathname.replace(/\/+$/, "") : "";
+        connect(`${proto}//${target.host}${basePath}/ws/scores`);
       } else {
-        setConn("live", "Connected · Serverless");
+        setConn("demo", "Serverless fallback · Polling");
         await fetchSnapshotOnce();
         setInterval(() => document.visibilityState === "visible" && fetchSnapshotOnce(), 20000);
       }

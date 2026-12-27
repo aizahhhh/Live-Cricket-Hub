@@ -45,7 +45,7 @@ def demo_idempotency(base_url: str) -> None:
         (
             b["batch_id"]
             for b in batches
-            if b.get("source") == "cricketdata" and b.get("records_inserted", 0) > 0
+            if str(b.get("source", "")).startswith("cricketdata") and b.get("records_inserted", 0) > 0
         ),
         batches[0]["batch_id"],
     )

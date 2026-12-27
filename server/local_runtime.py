@@ -95,7 +95,7 @@ class LocalPipelineRuntime:
         self.active_workers.clear()
 
         for idx in range(1, count + 1):
-            wid = f"worker-{idx}"
+            wid = f"local-worker-{idx}"
             self.active_workers[wid] = "idle"
             self.worker_tasks.append(asyncio.create_task(self._worker_loop(wid)))
 
@@ -171,6 +171,10 @@ class LocalPipelineRuntime:
     def status_snapshot(self) -> dict[str, Any]:
         return {
             "mode": "local",
+            "is_fallback": True,
+            "uses_rabbitmq": False,
+            "uses_redis": False,
+            "staging_persistent": True,
             "workers_up": len(self.active_workers),
             "workers_target": self.desired_workers,
             "workers": [

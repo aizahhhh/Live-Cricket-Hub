@@ -117,7 +117,8 @@ def _process_batch_inline(item: dict[str, Any]) -> dict[str, Any]:
     for attempt in range(1, settings.max_batch_retries + 1):
         try:
             outcome = process_batch_payload(db, settings, item, publish_event=False)
-            outcome["worker_id"] = "serverless-worker"
+            outcome["worker_id"] = "serverless-inline"
+            outcome["is_fallback"] = True
             recent_events.insert(0, outcome)
             del recent_events[40:]
             return outcome
@@ -142,7 +143,8 @@ def _process_batch_inline(item: dict[str, Any]) -> dict[str, Any]:
                 DEAD_LETTER_BATCHES.inc()
                 dlq_ev = {
                     "type": "batch_dead_letter",
-                    "worker_id": "serverless-worker",
+                    "worker_id": "serverless-inline",
+                    "is_fallback": True,
                     "batch_id": batch_id,
                     "source": source,
                     "retries": attempt,
@@ -163,9 +165,13 @@ def _query_rabbitmq_metrics() -> dict[str, Any]:
         counts = db.get_pipeline_stats().get("batch_counts", {})
         return {
             "mode": "serverless",
-            "workers_up": 1,
-            "workers_target": 1,
-            "workers": [{"id": "serverless-inline", "state": "ready"}],
+            "is_fallback": True,
+            "uses_rabbitmq": False,
+            "uses_redis": False,
+            "staging_persistent": False,
+            "workers_up": 0,
+            "workers_target": 0,
+            "workers": [{"id": "serverless-inline (not RabbitMQ)", "state": "inline"}],
             "queue_depth": counts.get("queued", 0),
             "dlq_depth": counts.get("dead_letter", 0),
             "recent_events": recent_events[:20],
@@ -240,6 +246,10 @@ def _query_rabbitmq_metrics() -> dict[str, Any]:
 
     payload = {
         "mode": "distributed",
+        "is_fallback": False,
+        "uses_rabbitmq": True,
+        "uses_redis": True,
+        "staging_persistent": True,
         "workers_up": consumers,
         "workers_target": 4,
         "workers": workers,
@@ -292,6 +302,8 @@ def build_full_snapshot() -> dict[str, Any]:
     snapshot = {
         "type": "snapshot",
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "runtime_mode": settings.runtime_mode,
+        "database_backend": "sqlite" if db.is_sqlite else "supabase_postgres",
         "matches": matches,
         "results": results,
         "batches": batches,
@@ -299,7 +311,7 @@ def build_full_snapshot() -> dict[str, Any]:
         "stats": stats,
         "pipeline": pipeline,
         "recent_events": pipeline.get("recent_events", recent_events[:20]),
-        "attribution": "Powered by CricketData API & SportScore API (public feed)",
+        "attribution": "Powered by CricketData API, SportScore API (public feed), and historical CSV archive",
     }
     _refresh_prometheus_gauges(snapshot)
     return snapshot
@@ -458,7 +470,12 @@ async def get_runtime_config() -> dict[str, Any]:
     return {
         "runtime_mode": settings.runtime_mode,
         "supports_websocket": settings.runtime_mode != "serverless",
+        "uses_rabbitmq": settings.runtime_mode == "distributed",
+        "uses_redis": settings.runtime_mode == "distributed",
+        "staging_persistent": settings.runtime_mode != "serverless",
+        "is_fallback": settings.runtime_mode != "distributed",
         "database_backend": "sqlite" if db.is_sqlite else "supabase_postgres",
+        "backend_url": os.getenv("BACKEND_API_URL", "").strip().rstrip("/"),
         "is_vercel": bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV")),
     }
 
@@ -513,7 +530,7 @@ async def _dispatch_staged(staged_items: list[dict[str, Any]]) -> list[dict[str,
     return []
 
 
-def _resolve_replay_file(batch: dict[str, Any]) -> Path | None:
+def _resolve_replay_file(batch: dict[str, Any], *, allow_fallback: bool = True) -> Path | None:
     raw_path = str(batch["file_path"])
     candidate = Path(raw_path)
     if candidate.exists():
@@ -524,11 +541,13 @@ def _resolve_replay_file(batch: dict[str, Any]) -> Path | None:
         in_staging = settings.staging_dir / normalized_name
         if in_staging.exists():
             return in_staging
+    if not allow_fallback:
+        return None
     source = str(batch.get("source", ""))
-    if source == "csv_inbox":
+    if source.startswith("csv"):
         p = settings.inbox_dir / "past_results.csv"
         return p if p.exists() else None
-    if source == "sportscore":
+    if source.startswith("sportscore"):
         p = settings.inbox_dir / "recorded" / "sportscore_live_sample.json"
         return p if p.exists() else None
     p = settings.inbox_dir / "recorded" / "cricketdata_live_sample.json"
@@ -572,7 +591,7 @@ async def trigger_next_ball() -> dict[str, Any]:
         _stage_raw_bytes,
         db,
         settings,
-        source="cricketdata",
+        source="cricketdata_demo",
         raw_bytes=raw_bytes,
         extension="json",
         publish=(settings.runtime_mode == "distributed"),
@@ -614,8 +633,14 @@ async def replay_batch(batch_id: str) -> dict[str, Any]:
     if not batch:
         raise HTTPException(status_code=404, detail=f"Batch {batch_id} not found")
 
-    resolved_path = _resolve_replay_file(batch)
-    file_path_str = str(resolved_path) if resolved_path else str(batch["file_path"])
+    allow_fallback = settings.runtime_mode == "serverless"
+    resolved_path = _resolve_replay_file(batch, allow_fallback=allow_fallback)
+    if resolved_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Persistent staged raw file missing for batch {batch_id}.",
+        )
+    file_path_str = str(resolved_path)
     msg = {
         "batch_id": batch["batch_id"],
         "source": batch["source"],
@@ -634,8 +659,13 @@ async def replay_batch(batch_id: str) -> dict[str, Any]:
     if local_runtime is not None:
         await local_runtime.enqueue_batch(msg)
     else:
-        await asyncio.to_thread(publish_batch_message, msg, settings)
+        prev_status = str(batch.get("status", "staged"))
         await asyncio.to_thread(db.update_batch_status, batch_id, "queued")
+        try:
+            await asyncio.to_thread(publish_batch_message, msg, settings)
+        except Exception:
+            await asyncio.to_thread(db.update_batch_status, batch_id, prev_status)
+            raise
     snapshot = await asyncio.to_thread(build_full_snapshot)
     return {"replayed": batch_id, "status": "queued", "snapshot": snapshot}
 
@@ -719,7 +749,7 @@ FRONTEND_DIR = ROOT_DIR / "frontend"
 if FRONTEND_DIR.exists() and not os.getenv("VERCEL"):
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:
-        target = FRONTEND_DIR / full_path
-        if full_path and target.exists() and target.is_file():
+        target = (FRONTEND_DIR / full_path).resolve()
+        if full_path and target.is_relative_to(FRONTEND_DIR.resolve()) and target.is_file():
             return FileResponse(str(target))
         return FileResponse(str(FRONTEND_DIR / "index.html"))

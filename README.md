@@ -2,7 +2,7 @@
 
 **Live cricket scores, automatic data cleaning, and a real-time health dashboard — built for AI-239 Programming for AI at UET Lahore.**
 
-> **Live Demo (Vercel + Supabase):** https://live-cricket-hub-five.vercel.app/  
+> **Vercel Frontend URL:** https://live-cricket-hub-five.vercel.app/ *(connects to the distributed Docker Compose backend via `BACKEND_API_URL`, or shows clearly labelled serverless fallback polling when unset)*  
 > **Team:** Aiza Kashif (`2025-AI-251`) & Umama Ume Amen (`2025-AI-264`), Section A  
 > **Submitted to:** Sir Shabban Satti, Department of Electrical Engineering, UET Lahore  
 > **Proposal:** [Cricket_Live_Hub_Proposal.pdf](Cricket_Live_Hub_Proposal.pdf)
@@ -149,7 +149,7 @@ flowchart LR
 | **CricketData API** | Live matches, runs, wickets, overs, venues, and results | Free key required — **hard limit of 100 calls per day**, tracked in the `api_budget` table so we never go over |
 | **SportScore API** | Extra live match listings and match status | No key needed — shows required *"Powered by SportScore"* link on the website |
 | **CSV Inbox Folder** (`data/inbox/*.csv`) | Past match results (date, teams, venue, winner) | Local file — unchanged files are skipped automatically so they aren't processed twice |
-| **Recorded Replay Files** (`data/inbox/recorded/`) | Saved sample matches for offline demos | Uses **0 API hits** when `ENABLE_LIVE_EXTERNAL_APIS=false` (also acts as automatic backup if an API is down) |
+| **Recorded Replay Files** (`data/inbox/recorded/`, `demo_sequence/`) | Saved sample matches labelled `*_recorded` / `*_demo` in `batches` and UI | Uses **0 API hits** when `ENABLE_LIVE_EXTERNAL_APIS=false` (also fallback if an API fails) |
 
 > **Good to know about SportScore:** SportScore's free public widget endpoint provides match names, times, and status (like *live* or *upcoming*), but does **not** include ball-by-ball runs, wickets, or overs. So live scores come from CricketData API, live match listings/status come from SportScore, and our offline recorded sample includes full SportScore scores so both formats can be demonstrated anytime.
 
@@ -216,8 +216,14 @@ These are the 5 required qualities from Section 8 of our proposal and how anyone
 Open PowerShell in the project folder and run:
 
 ```powershell
-cd "D:\Live cricket Hub"
+cd "<project-folder>"
 docker compose up -d
+```
+
+To scale worker replicas for the parallelism demo:
+
+```powershell
+docker compose up -d --scale worker=1   # or worker=3 / worker=4
 ```
 
 *(Only add `--build` if you changed the code — first build downloads Python packages; later starts take just a few seconds.)*
@@ -245,10 +251,11 @@ docker compose down
 
 ---
 
-### Option B — Quick Preview Without Docker (Backup Mode)
+### Option B — Local Preview Without Docker (Simulated Fallback)
 
 Just double-click **`start_local.bat`** (or run `python local_preview.py`) and open **http://127.0.0.1:8000**.  
-It uses Supabase PostgreSQL if `DATABASE_URL` is set in `.env`, or a local `data/local_dev.db` file if not — with a built-in 4-worker simulator.
+This is a **clearly labelled single-process fallback** (in-process simulated queue and 4 async tasks, not RabbitMQ or Redis). It uses PostgreSQL when `DATABASE_URL` is set in `.env`, or a local `data/local_dev.db` SQLite fallback otherwise.  
+*(Official `RUNTIME_MODE=distributed` requires a PostgreSQL `DATABASE_URL` and refuses to fall back to SQLite.)*
 
 ---
 
@@ -269,17 +276,13 @@ It uses Supabase PostgreSQL if `DATABASE_URL` is set in `.env`, or a local `data
 
 ---
 
-### Option D — Public Website on Vercel (Always Online)
+### Option D — Vercel Frontend Hosting
 
 **Live URL:** https://live-cricket-hub-five.vercel.app/
 
-This repo includes `vercel.json` and `api/index.py` so the frontend + API run publicly on Vercel backed by Supabase PostgreSQL:
-1. Import `https://github.com/aizahhhh/Live-Cricket-Hub` on https://vercel.com.
-2. Add `DATABASE_URL` (use the Supabase **port `6543` Transaction pooler** URI) under **Project Settings → Environment Variables**.
-3. *(Optional)* Add `CRICKETDATA_API_KEY` and `ENABLE_LIVE_EXTERNAL_APIS=true`.
-4. Deploy!
-
-*(Note: Vercel hosts serverless HTTP pages only — RabbitMQ, Redis, the 4 background workers, Prometheus, and Grafana need **Option A: Docker Compose** for the full live architecture demo.)*
+Vercel hosts the static frontend (`frontend/`) and a lightweight `/api/*` serverless gateway (`api/index.py`):
+- **Connected to distributed backend (official):** Deploy the Docker Compose backend (scheduled ingestor, persistent raw staging volume, RabbitMQ, 4 workers, PostgreSQL, Redis, FastAPI WebSockets, Prometheus, Grafana) and set **`BACKEND_API_URL`** (Vercel env var) or `backendUrl` in `frontend/config.js` to its public HTTPS URL. The browser connects directly via REST + `wss://.../ws/scores`.
+- **Standalone serverless fallback (when `BACKEND_API_URL` is unset):** Runs clearly labelled HTTP polling (20s), inline execution, and ephemeral `/tmp` staging backed by Supabase PostgreSQL (`DATABASE_URL` port `6543` Transaction pooler). It does **not** run RabbitMQ workers, Redis, WebSockets, Prometheus, or Grafana.
 
 ---
 
@@ -312,7 +315,7 @@ docker exec cricket-rabbitmq rabbitmqctl purge_queue batches.dlq
 python -m pytest -v
 ```
 
-All **11 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap, live/stall timestamps, CricketData error fallback, WebSocket streaming, and serverless mode).
+All **14 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap, live/stall timestamps, CricketData error fallback, PostgreSQL requirement in distributed mode, live/recorded/historical source labels, manual ack + 3-attempt retry + DLQ routing, WebSocket streaming, and serverless fallback metadata).
 
 ---
 
@@ -343,7 +346,7 @@ As divided equally in Section 2 of the proposal:
 | **`prometheus/`** | Tells Prometheus which services to watch every 15s and defines alert rules (`prometheus.yml`, `alerts.yml`). |
 | **`grafana/`** | Pre-built Grafana dashboard, data source link, and alert rules — loads automatically on startup. |
 | **`scripts/`** | Handy helper scripts: `setup_supabase.py` (DB test) and `viva_demo.py` (runnable viva demos). |
-| **`tests/`** | 11 automated tests checking that everything works correctly (`test_pipeline.py`). |
+| **`tests/`** | 14 automated tests checking that everything works correctly (`test_pipeline.py`). |
 | **`api/` & `vercel.json`** | Entry point and routing for optional Vercel hosting. |
 | **`docs/screenshots/`** | Screenshots used in this README. |
 | **`docker-compose.yml`** | Master recipe that starts all 10 containers together with one command. |

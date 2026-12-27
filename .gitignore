@@ -15,6 +15,8 @@ frontend/dist/
 # Local runtime & secrets
 .env
 data/local_dev.db
+data/local_dev.db-shm
+data/local_dev.db-wal
 data/staging/*.json
 data/staging/*.csv
 !data/staging/.gitkeep

@@ -119,8 +119,21 @@ class DatabaseClient:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        # Use Supabase PostgreSQL whenever DATABASE_URL is set; SQLite is only the fallback.
-        self.is_sqlite = not self.settings.database_url
+        db_url = self.settings.database_url.strip()
+        if not db_url:
+            if self.settings.runtime_mode == "distributed":
+                raise RuntimeError(
+                    "DATABASE_URL must be set to a PostgreSQL URI when RUNTIME_MODE=distributed. "
+                    "SQLite fallback is only allowed in explicit local/serverless sandbox mode."
+                )
+            self.is_sqlite = True
+        elif not db_url.startswith(("postgres://", "postgresql://")):
+            raise ValueError(
+                "DATABASE_URL must use a postgres:// or postgresql:// URI "
+                f"(got scheme {db_url.split(':', 1)[0]!r})."
+            )
+        else:
+            self.is_sqlite = False
         self._use_pool = (not self.is_sqlite) and self.settings.runtime_mode != "serverless"
         if not self.is_sqlite:
             import psycopg  # noqa: F401
