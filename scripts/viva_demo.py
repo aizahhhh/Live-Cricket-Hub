@@ -3,7 +3,7 @@
 Demonstrates the 5 required qualities against either Docker Compose (`--url http://localhost:8000`)
 or local preview mode:
 1. Scaling: Burst 8 batches and measure throughput across 1 vs 4 workers.
-2. Fault Tolerance: Crash a worker (`docker exec livecrickethub-worker-4 kill 1`) or inject a poison batch; verify RabbitMQ requeues, restart recovers, and 3 failures route to `batches.dlq`.
+2. Fault Tolerance: Crash a worker (`docker exec livecrickethub-worker-4 python -c "import os, signal; os.kill(1, signal.SIGTERM)"`) or inject a poison batch; verify RabbitMQ requeues, restart recovers, and 3 failures route to `batches.dlq`.
 3. Idempotency: Replay the exact same batch twice; verify DB `total_score_rows` stays identical.
 4. Decoupling: Pause/stop workers while ingestor queues batches; resume workers to drain backlog.
 5. Observability: Inspect live Prometheus metrics & Grafana alerts.

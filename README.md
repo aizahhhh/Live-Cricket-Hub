@@ -298,7 +298,7 @@ You can run every demo from the **Pipeline & Workers** tab in the browser **or**
 | **2. Scaling (1 vs 4 workers)** | Run `docker compose up -d --scale worker=1` then `python scripts/viva_demo.py scaling`, then repeat with `--scale worker=4` | Compare how much faster 4 workers clear an 8-batch burst |
 | **3. Decoupling** | `docker compose stop worker`, then run `Invoke-RestMethod -Method Post "http://localhost:8000/api/demo/burst?count=4"`, then check the UI or RabbitMQ, then `docker compose start worker` | Queue depth jumps to `4` while workers are off (`0/4`), then drains to `0` once workers return |
 | **4. Fault Tolerance (DLQ)** | Click **Inject poison (3× → DLQ)** in the UI, or run `python scripts/viva_demo.py dlq` | Batch retries 3 times, moves to `batches.dlq`, and `DeadLetterGrowing` alert fires in Grafana/Prometheus |
-| **4b. Worker Crash Recovery** | `docker exec livecrickethub-worker-4 kill 1` then `docker compose ps worker` | Docker automatically restarts the crashed worker (`restart: always`) |
+| **4b. Worker Crash Recovery** | `docker exec livecrickethub-worker-4 python -c "import os, signal; os.kill(1, signal.SIGTERM)"` then `docker compose ps worker` | Docker automatically restarts the crashed worker (`restart: always`) |
 | **5. Observability** | Open Prometheus (`:9090/targets`) and Grafana (`:3000`) | All 6 targets `UP`, live throughput graphs, and alert rules changing state live |
 
 **Clean up after the DLQ demo** so alerts return to green:
