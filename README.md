@@ -11,7 +11,7 @@
 
 ## Table of Contents
 
-1. [What Is This Project? (In Plain English)](#what-is-this-project-in-plain-english)
+1. [What Is This Project?](#what-is-this-project)
 2. [How It Looks — Project Screenshots](#how-it-looks--project-screenshots)
 3. [How a Score Travels to Your Screen](#how-a-score-travels-to-your-screen)
 4. [Where the Cricket Data Comes From](#where-the-cricket-data-comes-from)
@@ -27,7 +27,7 @@
 
 ---
 
-## What Is This Project? 
+## What Is This Project?
 
 Imagine running a **live TV cricket commentary room**:
 
@@ -140,6 +140,8 @@ flowchart LR
 6. **Ring the bell (`redis` → `api` → browser):** After saving, the worker sends a quick notice through Redis. FastAPI forwards it over a live WebSocket connection straight to every open browser tab.
 7. **Watch the health (`prometheus` + `grafana`):** Every 15 seconds, Prometheus gathers health stats from all 4 workers, the API, and RabbitMQ, and Grafana draws charts and checks alerts.
 
+**Tech Stack:** Python 3.11 · FastAPI + WebSockets (`uvicorn`) · RabbitMQ 3.13 (AMQP + DLX/DLQ + Prometheus plugin) · Redis 7 (Pub/Sub) · Supabase PostgreSQL (`psycopg` 3) · Prometheus v2.55.1 · Grafana 11.3.1 · Docker Compose · Plain HTML/CSS/JS frontend · Optional Vercel serverless fallback gateway.
+
 ---
 
 ## Where the Cricket Data Comes From
@@ -226,7 +228,7 @@ To scale worker replicas for the parallelism demo:
 docker compose up -d --scale worker=1   # or worker=3 / worker=4
 ```
 
-*(Only add `--build` if you changed the code — first build downloads Python packages; later starts take just a few seconds.)*
+*(Add `--build --force-recreate` if you changed code or moved the project folder — stale bind mounts from an old path cause `Exited (127)` on RabbitMQ/Prometheus.)*
 
 Wait about **20–30 seconds**, then check status:
 
@@ -281,8 +283,18 @@ This is a **clearly labelled single-process fallback** (in-process simulated que
 **Live URL:** https://live-cricket-hub-five.vercel.app/
 
 Vercel hosts the static frontend (`frontend/`) and a lightweight `/api/*` serverless gateway (`api/index.py`):
-- **Connected to distributed backend (official):** Deploy the Docker Compose backend (scheduled ingestor, persistent raw staging volume, RabbitMQ, 4 workers, PostgreSQL, Redis, FastAPI WebSockets, Prometheus, Grafana) and set **`BACKEND_API_URL`** (Vercel env var) or `backendUrl` in `frontend/config.js` to its public HTTPS URL. The browser connects directly via REST + `wss://.../ws/scores`.
-- **Standalone serverless fallback (when `BACKEND_API_URL` is unset):** Runs clearly labelled HTTP polling (20s), inline execution, and ephemeral `/tmp` staging backed by Supabase PostgreSQL (`DATABASE_URL` port `6543` Transaction pooler). It does **not** run RabbitMQ workers, Redis, WebSockets, Prometheus, or Grafana.
+- **Connected to a distributed backend (when `BACKEND_API_URL` is set):** Set **`BACKEND_API_URL`** (Vercel env var) or `backendUrl` in `frontend/config.js` to the public HTTPS URL of a deployed Docker Compose FastAPI backend. The browser connects directly via REST + `wss://.../ws/scores`.
+- **Current public deployment (`BACKEND_API_URL` is unset — standalone serverless fallback):** Runs clearly labelled HTTP polling (20s), inline execution (`serverless-inline (not RabbitMQ)`, `workers_up: 0`), and ephemeral `/tmp` staging backed by Supabase PostgreSQL (`DATABASE_URL` port `6543` Transaction pooler). It does **not** run scheduled cron ingestion, persistent raw staging, RabbitMQ workers, Redis Pub/Sub, WebSockets, Prometheus, or Grafana.
+
+| Feature | Local Docker Compose (Official) | Vercel Deployment (Current Fallback) |
+|---|---|---|
+| Frontend scorecard & Pipeline tab | Yes | Yes |
+| Database | Supabase PostgreSQL (required; SQLite blocked) | Supabase PostgreSQL (`DATABASE_URL`) |
+| Scheduled 5-min cron + persistent staging | Yes (`ingestor` + `./data/staging`) | No (ephemeral `/tmp`) |
+| RabbitMQ (`batches.raw`, 3-retry, `batches.dlq`) | Yes (durable queues, manual ack) | No (inline Python execution) |
+| Independent workers | Yes (`worker × 4`, scalable) | No (`workers_up: 0`) |
+| Redis Pub/Sub + FastAPI WebSocket | Yes (`ws://localhost:8000/ws/scores`) | No (20s HTTP polling) |
+| Prometheus + Grafana + alerts | Yes (`:9090`, `:3000`) | No (Docker only) |
 
 ---
 
@@ -317,6 +329,21 @@ python -m pytest -v
 
 All **14 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap, live/stall timestamps, CricketData error fallback, PostgreSQL requirement in distributed mode, live/recorded/historical source labels, manual ack + 3-attempt retry + DLQ routing, WebSocket streaming, and serverless fallback metadata).
 
+### Verified Live Results (Docker Compose + Supabase PostgreSQL)
+
+| Check | Verified Result |
+|---|---|
+| Automated tests (`python -m pytest -v`) | **14 passed**, 1 Starlette/AnyIO deprecation warning |
+| Stack health (`docker compose ps`) | All **10** containers up (`api`, `rabbitmq`, `redis` healthy; `worker × 4`, `ingestor`, `prometheus`, `grafana` running) |
+| Scheduled ingestion (`ingestor`) | Cron runs every 5 min automatically (confirmed staging `cricketdata` + `sportscore` batches) |
+| Parallelism / Scaling (`viva_demo.py scaling`) | 8-batch burst: **45.90s** (`worker=1`) vs **20.03s** (`worker=4`) |
+| Idempotency (`viva_demo.py idempotency`) | 2 replays left `score_updates` unchanged (**96 → 96 rows**) |
+| Decoupling (`stop`/`start worker`) | `workers_up=0` queued **4** messages in `batches.raw`; restarting drained to **0** (`4` consumers) |
+| Fault tolerance (crash + DLQ) | PID 1 `SIGTERM` restarted `livecrickethub-worker-4` (`restarts=1`, `4` consumers back); poison batch retried **3×** → `batches.dlq` (`1` msg, purged back to `0`) |
+| WebSocket + Redis Pub/Sub | `ws://localhost:8000/ws/scores` connected (`distributed`, `supabase_postgres`) and received **4** live events from **4** distinct worker containers |
+| Observability (Prometheus & Grafana) | All **6** targets `up`; `DeadLetterGrowing` moved `inactive → pending` on DLQ message and back to `inactive` after purge; Grafana `11.3.1` dashboard HTTP `200` |
+| Vercel deployment | `https://live-cricket-hub-five.vercel.app/` — verified in standalone serverless fallback mode (`is_fallback: true`, `uses_rabbitmq: false`, `uses_redis: false`, `staging_persistent: false`, `supabase_postgres`) |
+
 ---
 
 ## Who Built What
@@ -347,7 +374,7 @@ As divided equally in Section 2 of the proposal:
 | **`grafana/`** | Pre-built Grafana dashboard, data source link, and alert rules — loads automatically on startup. |
 | **`scripts/`** | Handy helper scripts: `setup_supabase.py` (DB test) and `viva_demo.py` (runnable viva demos). |
 | **`tests/`** | 14 automated tests checking that everything works correctly (`test_pipeline.py`). |
-| **`api/` & `vercel.json`** | Entry point and routing for optional Vercel hosting. |
+| **`api/` & `vercel.json`** | Entry point and routing for the Vercel frontend and serverless fallback gateway. |
 | **`docs/screenshots/`** | Screenshots used in this README. |
 | **`docker-compose.yml`** | Master recipe that starts all 10 containers together with one command. |
 | **`start_local.bat` / `local_preview.py`** | One-click Windows backup mode if Docker isn't running. |
@@ -362,7 +389,7 @@ As divided equally in Section 2 of the proposal:
 - **Why does SportScore not show runs/overs for live matches?**  
   SportScore's free public widget only returns match listings and live status — not ball-by-ball runs or overs. CricketData provides the live scores, and `data/inbox/recorded/sportscore_live_sample.json` provides full scores for offline demos.
 - **Why does `CricketData Budget` go up slowly?**  
-  The automatic collector runs every 5 minutes when `ENABLE_LIVE_EXTERNAL_APIS=true`. Once it reaches **100/100** for the day, it **stops calling CricketData automatically** until midnight UTC and replays recorded samples instead.
+  The automatic collector runs every 5 minutes when `ENABLE_LIVE_EXTERNAL_APIS=true`. Once it reaches **100/100** for the day, it **skips live CricketData API calls automatically** until midnight UTC (no further quota spent). Set `ENABLE_LIVE_EXTERNAL_APIS=false` to replay recorded samples with **0** API hits.
 - **Grafana shows "No data" right after startup?**  
   Wait 15–30 seconds for Prometheus's first check-in, then click the refresh button at the top right of Grafana.
 - **Can I commit `.env` to GitHub?**  
