@@ -260,6 +260,11 @@ def test_fastapi_websocket_and_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_pat
     server_main.settings = cfg
     server_main.db = DatabaseClient(cfg)
     server_main._schema_ready = False
+    server_main._snapshot_cache["ts"] = 0.0
+    server_main._snapshot_cache["data"] = None
+    server_main.recent_events.clear()
+    # Prevent local lifespan auto-ingest from broadcasting background events mid-test.
+    monkeypatch.setattr(server_main, "run_ingest_cycle", lambda *_args, **_kwargs: [])
 
     with TestClient(server_main.app) as client:
         resp = client.get("/health")
@@ -300,6 +305,9 @@ def test_vercel_serverless_mode_inline_pipeline(monkeypatch: pytest.MonkeyPatch,
     server_main.settings = cfg
     server_main.db = DatabaseClient(cfg)
     server_main._schema_ready = False
+    server_main._snapshot_cache["ts"] = 0.0
+    server_main._snapshot_cache["data"] = None
+    server_main.recent_events.clear()
 
     with TestClient(vercel_entry.app) as client:
         cfg_res = client.get("/api/config")
@@ -661,6 +669,9 @@ def test_api_metrics_middleware_and_route_template_labels(
     server_main._schema_ready = False
     server_main._snapshot_cache["ts"] = 0.0
     server_main._snapshot_cache["data"] = None
+    server_main.recent_events.clear()
+    # Prevent local lifespan auto-ingest from broadcasting background events mid-test.
+    monkeypatch.setattr(server_main, "run_ingest_cycle", lambda *_args, **_kwargs: [])
 
     with TestClient(server_main.app) as client:
         assert client.get("/health").status_code == 200
@@ -697,6 +708,7 @@ def test_api_endpoints_and_error_handling(tmp_path: Path) -> None:
     server_main._schema_ready = False
     server_main._snapshot_cache["ts"] = 0.0
     server_main._snapshot_cache["data"] = None
+    server_main.recent_events.clear()
 
     with TestClient(server_main.app) as client:
         assert client.get("/api/matches").status_code == 200
