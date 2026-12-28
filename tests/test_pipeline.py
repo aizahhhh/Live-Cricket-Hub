@@ -684,3 +684,27 @@ def test_grafana_dashboard_json_and_valid_rabbitmq_metric_names() -> None:
         assert "id" in panel and "gridPos" in panel
         if panel["type"] != "alertlist":
             assert panel.get("targets"), f"Panel {panel['id']} has no targets"
+        if panel["id"] == 10:
+            assert "or sum by (instance)" in panel["targets"][0]["expr"]
+
+
+def test_api_endpoints_and_error_handling(tmp_path: Path) -> None:
+    cfg = _make_local_settings(tmp_path, runtime_mode="local")
+    import server.main as server_main
+
+    server_main.settings = cfg
+    server_main.db = DatabaseClient(cfg)
+    server_main._schema_ready = False
+    server_main._snapshot_cache["ts"] = 0.0
+    server_main._snapshot_cache["data"] = None
+
+    with TestClient(server_main.app) as client:
+        assert client.get("/api/matches").status_code == 200
+        assert client.get("/api/batches").status_code == 200
+        budget = client.get("/api/budget")
+        assert budget.status_code == 200
+        assert budget.json()["daily_limit"] == 100
+        assert client.post("/api/demo/replay/nonexistent-batch").status_code == 404
+        ingest = client.post("/api/demo/ingest")
+        assert ingest.status_code == 200
+        assert "staged_count" in ingest.json()

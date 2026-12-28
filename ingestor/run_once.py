@@ -234,8 +234,8 @@ def _detect_json_source(raw_bytes: bytes) -> str:
             return "cricketdata"
         if isinstance(parsed, dict) and ("matches" in parsed or "home" in parsed):
             return "sportscore"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not auto-detect JSON source; falling back to recorded_json: %s", exc)
     return "recorded_json"
 
 

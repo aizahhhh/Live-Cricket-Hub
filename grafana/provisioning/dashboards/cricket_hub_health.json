@@ -139,7 +139,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "(sum by (instance) (cricket_hub_batches_processed_total{job=\"cricket-workers\",status=\"completed\"}) and on (instance) (up{job=\"cricket-workers\"} == 1)) or ((up{job=\"cricket-workers\"} == 1) * 0)", "legendFormat": "{{instance}}", "refId": "A" }
+        { "expr": "sum by (instance) (cricket_hub_batches_processed_total{job=\"cricket-workers\",status=\"completed\"} and on (instance) (up{job=\"cricket-workers\"} == 1)) or sum by (instance) ((up{job=\"cricket-workers\"} == 1) * 0)", "legendFormat": "{{instance}}", "refId": "A" }
       ],
       "options": {
         "orientation": "horizontal",

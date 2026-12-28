@@ -227,8 +227,8 @@ def _query_rabbitmq_metrics() -> dict[str, Any]:
         q_dlq = ch.queue_declare(queue=settings.rabbitmq_dlq, passive=True)
         dlq_depth = int(q_dlq.method.message_count)
         conn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("RabbitMQ status check failed: %s", exc)
 
     # Enrich with real worker replica instances from Prometheus when available.
     try:
@@ -250,8 +250,8 @@ def _query_rabbitmq_metrics() -> dict[str, Any]:
                     }
                 )
             workers.sort(key=lambda w: w["id"])
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Prometheus worker status query failed: %s", exc)
 
     if not workers:
         workers = [
@@ -379,7 +379,8 @@ async def _redis_listener_loop() -> None:
                     continue
                 try:
                     event = json.loads(msg["data"])
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Ignoring malformed Redis pub/sub event: %s", exc)
                     continue
                 recent_events.insert(0, event)
                 del recent_events[40:]

@@ -375,13 +375,13 @@ docker exec cricket-rabbitmq rabbitmqctl purge_queue batches.dlq
 python -m pytest -v
 ```
 
-All **18 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap + provider `hitsToday` sync, super-over live status + Test format detection, intrabatch sequential wicket detection, live/stall timestamps, CricketData error fallback, PostgreSQL requirement in distributed mode, live/recorded/historical source labels, manual ack + 3-attempt retry + DLQ routing, FastAPI HTTP metrics & bounded route templates, Grafana dashboard JSON & RabbitMQ metric names, WebSocket streaming, and serverless fallback metadata).
+All **19 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap + provider `hitsToday` sync, super-over live status + Test format detection, intrabatch sequential wicket detection, live/stall timestamps, CricketData error fallback, PostgreSQL requirement in distributed mode, live/recorded/historical source labels, manual ack + 3-attempt retry + DLQ routing, FastAPI HTTP metrics & bounded route templates, REST endpoint error handling, Grafana dashboard JSON & RabbitMQ metric names, WebSocket streaming, and serverless fallback metadata). GitHub Actions CI (`.github/workflows/ci.yml`) runs Ruff lint, syntax checks, `pytest`, `node --check`, `docker compose config`, and Grafana JSON validation on every push and PR to `main`.
 
 ### Verified Live Results (Docker Compose + Supabase PostgreSQL)
 
 | Check | Verified Result |
 |---|---|
-| Automated tests (`python -m pytest -v`) | **18 passed**, 1 Starlette/AnyIO deprecation warning |
+| Automated tests (`python -m pytest -v`) | **19 passed**, 1 Starlette/AnyIO deprecation warning |
 | Stack health (`docker compose ps`) | All **10** containers up (`api`, `ingestor`, `rabbitmq`, `redis`, `worker × 4` healthy; `prometheus`, `grafana` running; host ports bound to `127.0.0.1`) |
 | Scheduled ingestion (`ingestor`) | Cron runs every 5 min automatically; `api_budget` synced with CricketData `info.hitsToday` (`88/100`) |
 | Worker DB write optimization | Batched multi-row upserts cut CricketData batch duration from **~24.5s** to **~3–5s** (`ConnectionPool` with `check_connection` + TCP keepalives prevents `SSL SYSCALL` EOF drops) |
@@ -420,9 +420,10 @@ As divided equally in Section 2 of the proposal:
 | **`prometheus/`** | Tells Prometheus which services to watch every 15s and defines alert rules (`prometheus.yml`, `alerts.yml`). |
 | **`grafana/`** | Pre-built Grafana dashboard, data source link, and alert rules — loads automatically on startup. |
 | **`scripts/`** | Handy helper scripts: `setup_supabase.py` (DB test) and `viva_demo.py` (runnable viva demos). |
-| **`tests/`** | 18 automated tests checking that everything works correctly (`test_pipeline.py`). |
+| **`tests/`** | 19 automated tests checking that everything works correctly (`test_pipeline.py`). |
 | **`api/` & `vercel.json`** | Entry point and routing for the Vercel frontend and serverless fallback gateway. |
 | **`docs/screenshots/`** | Screenshots used in this README. |
+| **`.github/workflows/ci.yml`** | GitHub Actions CI running Ruff lint, syntax checks, pytest, JS checks, and Compose/Grafana validation. |
 | **`docker-compose.yml`** | Master recipe that starts all 10 containers together with one command. |
 | **`start_local.bat` / `local_preview.py`** | One-click Windows backup mode if Docker isn't running. |
 | **`.env.example`** | Safe template showing which settings go in your private `.env` file (no real passwords inside). |

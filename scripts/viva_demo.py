@@ -80,6 +80,12 @@ def demo_scaling(base_url: str, count: int = 8) -> None:
 
 
 def demo_decoupling(base_url: str) -> None:
+    cfg = _get(f"{base_url}/api/config")
+    if cfg.get("runtime_mode") == "distributed":
+        print("[Decoupling] Distributed mode detected.")
+        print("Pause Docker workers with `docker compose stop worker`, send a burst, then run `docker compose start worker`:")
+        print(f"  Invoke-RestMethod -Method Post \"{base_url}/api/demo/burst?count=4\"")
+        return
     print("[Decoupling] Scaling workers to 0 (pausing consumers)...")
     print(json.dumps(_post(f"{base_url}/api/demo/workers/scale?count=0"), indent=2))
     print("[Decoupling] Running ingestor while workers are down...")

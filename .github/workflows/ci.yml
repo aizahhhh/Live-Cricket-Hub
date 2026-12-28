@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      RUNTIME_MODE: local
+      ENABLE_LIVE_EXTERNAL_APIS: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies and linter
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt ruff
+
+      - name: Lint Python with Ruff
+        run: ruff check --select F,E9,W605,B,S110 --ignore B008 .
+
+      - name: Check Python syntax
+        run: python -m compileall -q api ingestor scripts server shared tests worker local_preview.py
+
+      - name: Run pytest suite
+        run: python -m pytest -v
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate frontend JavaScript syntax
+        run: |
+          node --check frontend/config.js
+          node --check frontend/demo.js
+          node --check frontend/app.js
+
+      - name: Validate Docker Compose configuration
+        run: |
+          touch .env
+          docker compose config --quiet
+
+      - name: Validate Grafana dashboard and provisioning YAML
+        run: |
+          python -c "
+          import json, pathlib
+          p = pathlib.Path('grafana/provisioning/dashboards/cricket_hub_health.json')
+          data = json.loads(p.read_text(encoding='utf-8'))
+          assert data.get('panels'), 'Grafana dashboard has no panels'
+          print(f'Grafana dashboard OK ({len(data[\"panels\"])} panels)')
+          "
