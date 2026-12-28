@@ -5,10 +5,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from ingestor.run_once import _stage_raw_bytes, run_ingest_cycle
+from ingestor.run_once import (
+    _stage_raw_bytes,
+    collect_cricketdata,
+    collect_sportscore,
+    run_ingest_cycle,
+)
 from shared.config import Settings
 from shared.db import DatabaseClient
 from shared.transformations import (
@@ -49,7 +55,12 @@ def _make_local_settings(tmp_path: Path, runtime_mode: str = "local") -> Setting
                         "targetRuns": 176,
                         "score": [
                             {"r": 175, "w": 6, "o": 20.0, "inning": "England Inning 1"},
-                            {"r": 142, "w": 4, "o": 16.2, "inning": "Pakistan Inning 2"},
+                            {
+                                "r": 142,
+                                "w": 4,
+                                "o": 16.2,
+                                "inning": "Pakistan Inning 2",
+                            },
                         ],
                     }
                 ]
@@ -92,7 +103,13 @@ def _make_local_settings(tmp_path: Path, runtime_mode: str = "local") -> Setting
                         "teams": ["PAK", "ENG"],
                         "targetRuns": 176,
                         "score": [
-                            {"r": 151, "w": 5, "o": 17.0, "inning": "Pakistan Inning 2", "wicket_flag": True}
+                            {
+                                "r": 151,
+                                "w": 5,
+                                "o": 17.0,
+                                "inning": "Pakistan Inning 2",
+                                "wicket_flag": True,
+                            }
                         ],
                     }
                 ]
@@ -248,7 +265,9 @@ def test_wicket_flag_detected_on_wicket_increase(tmp_path: Path) -> None:
     assert out2["wicket_events"][0]["wickets"] == 3
 
 
-def test_fastapi_websocket_and_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_fastapi_websocket_and_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     cfg = _make_local_settings(tmp_path, runtime_mode="local")
     monkeypatch.setenv("RUNTIME_MODE", "local")
     monkeypatch.setenv("LOCAL_DB_PATH", str(cfg.local_db_path))
@@ -291,7 +310,9 @@ def test_fastapi_websocket_and_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_pat
             assert pong["type"] == "pong"
 
 
-def test_vercel_serverless_mode_inline_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_vercel_serverless_mode_inline_pipeline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     cfg = _make_local_settings(tmp_path, runtime_mode="serverless")
     monkeypatch.setenv("RUNTIME_MODE", "serverless")
     monkeypatch.setenv("LOCAL_DB_PATH", str(cfg.local_db_path))
@@ -339,7 +360,9 @@ def test_vercel_serverless_mode_inline_pipeline(monkeypatch: pytest.MonkeyPatch,
         bid = nb_json["batch"]["batch_id"]
         replay = client.post(f"/api/demo/replay/{bid}")
         assert replay.status_code == 200
-        assert replay.json()["snapshot"]["stats"]["total_score_rows"] == initial_rows + 1
+        assert (
+            replay.json()["snapshot"]["stats"]["total_score_rows"] == initial_rows + 1
+        )
 
         # Poison batch -> retries 3 times then moves to dead_letter
         poison = client.post("/api/demo/poison")
@@ -363,7 +386,12 @@ def test_real_cricketdata_same_inning_label_and_comma_batting() -> None:
                 "teams": ["Uttarakhand", "Baroda"],
                 "score": [
                     {"r": 367, "w": 6, "o": 50, "inning": "baroda Inning 1"},
-                    {"r": 266, "w": 8, "o": 50, "inning": "Uttarakhand,Baroda Inning 1"},
+                    {
+                        "r": 266,
+                        "w": 8,
+                        "o": 50,
+                        "inning": "Uttarakhand,Baroda Inning 1",
+                    },
                 ],
             },
             {
@@ -403,13 +431,19 @@ def test_real_cricketdata_same_inning_label_and_comma_batting() -> None:
     assert chase_scores[1].required_run_rate == 8.0
 
 
-def test_unchanged_csv_inbox_not_restaged_and_live_timestamp_behavior(tmp_path: Path) -> None:
+def test_unchanged_csv_inbox_not_restaged_and_live_timestamp_behavior(
+    tmp_path: Path,
+) -> None:
     cfg = _make_local_settings(tmp_path)
     db = DatabaseClient(cfg)
     db.ensure_schema()
 
-    first_run = run_ingest_cycle(cfg, include_apis=False, include_inbox=True, archive_inbox=False, publish=False)
-    second_run = run_ingest_cycle(cfg, include_apis=False, include_inbox=True, archive_inbox=False, publish=False)
+    first_run = run_ingest_cycle(
+        cfg, include_apis=False, include_inbox=True, archive_inbox=False, publish=False
+    )
+    second_run = run_ingest_cycle(
+        cfg, include_apis=False, include_inbox=True, archive_inbox=False, publish=False
+    )
     assert len(first_run) == 1
     assert len(second_run) == 0
 
@@ -432,9 +466,20 @@ def test_unchanged_csv_inbox_not_restaged_and_live_timestamp_behavior(tmp_path: 
             ]
         }
     ).encode()
-    b1 = _stage_raw_bytes(db, cfg, source="cricketdata", raw_bytes=raw_live, extension="json", publish=False)
+    b1 = _stage_raw_bytes(
+        db,
+        cfg,
+        source="cricketdata",
+        raw_bytes=raw_live,
+        extension="json",
+        publish=False,
+    )
     process_batch_payload(db, cfg, b1, publish_event=False)
-    m1 = next(m for m in db.list_matches_with_latest_scores(stale_seconds=300) if m["match_id"] == "live-stall-check")
+    m1 = next(
+        m
+        for m in db.list_matches_with_latest_scores(stale_seconds=300)
+        if m["match_id"] == "live-stall-check"
+    )
     assert m1["is_stalled"] is False
 
     # Backdate last_updated to simulate 10 minutes without a new score, then re-poll identical score.
@@ -442,9 +487,20 @@ def test_unchanged_csv_inbox_not_restaged_and_live_timestamp_behavior(tmp_path: 
         conn.execute(
             "UPDATE matches SET last_updated = '2026-12-20T03:30:00+00:00' WHERE match_id = 'live-stall-check'"
         )
-    b2 = _stage_raw_bytes(db, cfg, source="cricketdata", raw_bytes=raw_live, extension="json", publish=False)
+    b2 = _stage_raw_bytes(
+        db,
+        cfg,
+        source="cricketdata",
+        raw_bytes=raw_live,
+        extension="json",
+        publish=False,
+    )
     process_batch_payload(db, cfg, b2, publish_event=False)
-    m2 = next(m for m in db.list_matches_with_latest_scores(stale_seconds=300) if m["match_id"] == "live-stall-check")
+    m2 = next(
+        m
+        for m in db.list_matches_with_latest_scores(stale_seconds=300)
+        if m["match_id"] == "live-stall-check"
+    )
     assert m2["is_stalled"] is True
 
 
@@ -475,11 +531,235 @@ def test_cricketdata_json_failure_falls_back_to_recorded(
             return {"status": "failure", "reason": "Blocked for 15 minutes"}
 
     monkeypatch.setattr("ingestor.run_once.httpx.get", lambda *a, **k: FakeResp())
-    staged = run_ingest_cycle(cfg, include_apis=True, include_inbox=False, publish=False)
+    staged = run_ingest_cycle(
+        cfg, include_apis=True, include_inbox=False, publish=False
+    )
     # Falls back to recorded CricketData sample + recorded SportScore sample (not failure JSON).
     cd_batch = next(b for b in staged if b["source"] == "cricketdata_recorded")
     body = json.loads(Path(cd_batch["file_path"]).read_text(encoding="utf-8"))
     assert "data" in body
+
+
+def test_cricketdata_request_shape_and_credential_redaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = _make_local_settings(tmp_path)
+    key = "test-api-key"
+    cfg = Settings(
+        runtime_mode="local",
+        database_url="",
+        local_db_path=cfg.local_db_path,
+        staging_dir=cfg.staging_dir,
+        inbox_dir=cfg.inbox_dir,
+        cricketdata_api_key=key,
+        enable_live_external_apis=True,
+    )
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+    response_body = {
+        "apikey": key,
+        "status": "success",
+        "info": {"hitsToday": 12},
+        "data": [{"id": "external-1", "teams": ["PAK", "ENG"], "score": []}],
+    }
+
+    class FakeResponse:
+        content = json.dumps(response_body).encode()
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return response_body
+
+    calls: list[tuple[str, dict, float]] = []
+
+    def fake_get(url: str, *, params: dict, timeout: float) -> FakeResponse:
+        calls.append((url, params, timeout))
+        return FakeResponse()
+
+    monkeypatch.setattr("ingestor.run_once.httpx.get", fake_get)
+    staged = collect_cricketdata(db, cfg, publish=False)
+
+    assert calls == [
+        (
+            cfg.cricketdata_api_url,
+            {"apikey": key, "offset": 0},
+            12.0,
+        )
+    ]
+    assert staged[0]["source"] == "cricketdata"
+    saved = json.loads(Path(staged[0]["file_path"]).read_text(encoding="utf-8"))
+    assert saved["data"] == response_body["data"]
+    assert "apikey" not in saved
+    assert db.get_api_budget()["cricketdata_hits"] == 12
+
+
+@pytest.mark.parametrize(
+    "failure", ["unauthorized", "rate_limit", "timeout", "malformed"]
+)
+def test_cricketdata_api_failures_fall_back_without_logging_credentials(
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _make_local_settings(tmp_path)
+    key = "secret-test-key"
+    cfg = Settings(
+        runtime_mode="local",
+        database_url="",
+        local_db_path=cfg.local_db_path,
+        staging_dir=cfg.staging_dir,
+        inbox_dir=cfg.inbox_dir,
+        cricketdata_api_key=key,
+        enable_live_external_apis=True,
+    )
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+    request = httpx.Request("GET", f"https://example.test/currentMatches?apikey={key}")
+
+    class FakeResponse:
+        content = b'{"status":"failure","reason":"Invalid API key"}'
+
+        def raise_for_status(self) -> None:
+            if failure == "unauthorized":
+                response = httpx.Response(401, request=request)
+                raise httpx.HTTPStatusError(
+                    "credential rejected", request=request, response=response
+                )
+            if failure == "rate_limit":
+                response = httpx.Response(429, request=request)
+                raise httpx.HTTPStatusError(
+                    "quota exceeded", request=request, response=response
+                )
+
+        def json(self) -> dict:
+            if failure == "malformed":
+                return {"status": "success", "data": "not-a-list"}
+            return {"status": "failure", "reason": "Invalid API key"}
+
+    def fake_get(*_args: object, **_kwargs: object) -> FakeResponse:
+        if failure == "timeout":
+            raise httpx.TimeoutException(
+                f"timed out for {request.url}", request=request
+            )
+        return FakeResponse()
+
+    monkeypatch.setattr("ingestor.run_once.httpx.get", fake_get)
+    staged = collect_cricketdata(db, cfg, publish=False)
+
+    assert staged[0]["source"] == "cricketdata_recorded"
+    assert key not in caplog.text
+
+
+def test_cricketdata_quota_exhaustion_uses_recorded_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = _make_local_settings(tmp_path)
+    cfg = Settings(
+        runtime_mode="local",
+        database_url="",
+        local_db_path=cfg.local_db_path,
+        staging_dir=cfg.staging_dir,
+        inbox_dir=cfg.inbox_dir,
+        cricketdata_api_key="test-api-key",
+        enable_live_external_apis=True,
+        cricketdata_daily_limit=1,
+    )
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+    assert db.try_consume_api_budget(limit=1) == (True, 1)
+
+    def unexpected_request(*_args: object, **_kwargs: object) -> None:
+        pytest.fail(
+            "CricketData must not be called after the configured quota is exhausted"
+        )
+
+    monkeypatch.setattr("ingestor.run_once.httpx.get", unexpected_request)
+    staged = collect_cricketdata(db, cfg, publish=False)
+
+    assert staged[0]["source"] == "cricketdata_recorded"
+
+
+def test_sportscore_widget_response_is_normalized(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = _make_local_settings(tmp_path)
+    cfg = Settings(
+        runtime_mode="local",
+        database_url="",
+        local_db_path=cfg.local_db_path,
+        staging_dir=cfg.staging_dir,
+        inbox_dir=cfg.inbox_dir,
+        enable_live_external_apis=True,
+    )
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+    response_body = {
+        "matches": [
+            {
+                "url": "/cricket/match/real-match",
+                "home": "Pakistan",
+                "away": "England",
+                "status": "live",
+                "status_text": "In progress",
+            }
+        ]
+    }
+
+    class FakeResponse:
+        content = json.dumps(response_body).encode()
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return response_body
+
+    monkeypatch.setattr(
+        "ingestor.run_once.httpx.get", lambda *_args, **_kwargs: FakeResponse()
+    )
+    staged = collect_sportscore(db, cfg, publish=False)
+
+    assert staged[0]["source"] == "sportscore"
+    body = Path(staged[0]["file_path"]).read_text(encoding="utf-8")
+    normalized = transform_raw_payload("sportscore", body)
+    assert normalized.matches[0].match_id == "sportscore-real-match"
+    assert normalized.matches[0].team_a == "Pakistan"
+    assert normalized.matches[0].team_b == "England"
+
+
+def test_malformed_sportscore_response_uses_recorded_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = _make_local_settings(tmp_path)
+    cfg = Settings(
+        runtime_mode="local",
+        database_url="",
+        local_db_path=cfg.local_db_path,
+        staging_dir=cfg.staging_dir,
+        inbox_dir=cfg.inbox_dir,
+        enable_live_external_apis=True,
+    )
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+
+    class FakeResponse:
+        content = b'{"error":"invalid response"}'
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"error": "invalid response"}
+
+    monkeypatch.setattr(
+        "ingestor.run_once.httpx.get", lambda *_args, **_kwargs: FakeResponse()
+    )
+    staged = collect_sportscore(db, cfg, publish=False)
+
+    assert staged[0]["source"] == "sportscore_recorded"
 
 
 def test_distributed_mode_requires_postgresql_url() -> None:
@@ -487,29 +767,65 @@ def test_distributed_mode_requires_postgresql_url() -> None:
     with pytest.raises(RuntimeError, match="DATABASE_URL"):
         DatabaseClient(cfg)
     with pytest.raises(ValueError, match="postgres"):
-        DatabaseClient(Settings(runtime_mode="distributed", database_url="sqlite:///tmp/nope.db"))
+        DatabaseClient(
+            Settings(runtime_mode="distributed", database_url="sqlite:///tmp/nope.db")
+        )
 
 
 def test_source_attribution_labels_live_recorded_demo_and_historical() -> None:
-    cd_payload = json.dumps({"data": [{"id": "m1", "teams": ["PAK", "ENG"], "status": "live", "score": []}]})
-    assert transform_raw_payload("cricketdata", cd_payload).matches[0].source_attribution == "CricketData API"
-    assert "recorded" in transform_raw_payload("cricketdata_recorded", cd_payload).matches[0].source_attribution.lower()
-    assert "demo" in transform_raw_payload("cricketdata_demo", cd_payload).matches[0].source_attribution.lower()
+    cd_payload = json.dumps(
+        {"data": [{"id": "m1", "teams": ["PAK", "ENG"], "status": "live", "score": []}]}
+    )
+    assert (
+        transform_raw_payload("cricketdata", cd_payload).matches[0].source_attribution
+        == "CricketData API"
+    )
+    assert (
+        "recorded"
+        in transform_raw_payload("cricketdata_recorded", cd_payload)
+        .matches[0]
+        .source_attribution.lower()
+    )
+    assert (
+        "demo"
+        in transform_raw_payload("cricketdata_demo", cd_payload)
+        .matches[0]
+        .source_attribution.lower()
+    )
 
-    ss_payload = json.dumps({"attribution": "Powered by SportScore API", "matches": [{"id": "m2", "home": "PAK", "away": "ENG", "status": "live"}]})
-    assert transform_raw_payload("sportscore_recorded", ss_payload).matches[0].source_attribution == "Powered by SportScore API (recorded sample)"
+    ss_payload = json.dumps(
+        {
+            "attribution": "Powered by SportScore API",
+            "matches": [{"id": "m2", "home": "PAK", "away": "ENG", "status": "live"}],
+        }
+    )
+    assert (
+        transform_raw_payload("sportscore_recorded", ss_payload)
+        .matches[0]
+        .source_attribution
+        == "Powered by SportScore API (recorded sample)"
+    )
 
     csv_raw = "date,team_a,team_b,venue,winner\n2026-10-20,PAK,eng,Lahore,Pakistan\n"
-    assert "historical" in transform_raw_payload("csv_inbox", csv_raw).matches[0].source_attribution.lower()
+    assert (
+        "historical"
+        in transform_raw_payload("csv_inbox", csv_raw)
+        .matches[0]
+        .source_attribution.lower()
+    )
 
 
-def test_worker_manual_ack_three_retries_and_dlq(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_worker_manual_ack_three_retries_and_dlq(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     import worker.main as worker_main
 
     cfg = _make_local_settings(tmp_path, runtime_mode="local")
     db = DatabaseClient(cfg)
     db.ensure_schema()
-    db.record_batch_staged("poison-1", "cricketdata_demo", str(tmp_path / "missing.json"))
+    db.record_batch_staged(
+        "poison-1", "cricketdata_demo", str(tmp_path / "missing.json")
+    )
 
     acked: list[int] = []
     nacked: list[tuple[int, bool]] = []
@@ -527,8 +843,12 @@ def test_worker_manual_ack_three_retries_and_dlq(monkeypatch: pytest.MonkeyPatch
         def basic_qos(self, prefetch_count: int) -> None:
             assert prefetch_count == 1
 
-        def basic_publish(self, exchange: str, routing_key: str, body: bytes, properties) -> None:
-            republished.append({"body": body, "headers": dict(properties.headers or {})})
+        def basic_publish(
+            self, exchange: str, routing_key: str, body: bytes, properties
+        ) -> None:
+            republished.append(
+                {"body": body, "headers": dict(properties.headers or {})}
+            )
 
         def basic_ack(self, delivery_tag: int) -> None:
             acked.append(delivery_tag)
@@ -536,15 +856,29 @@ def test_worker_manual_ack_three_retries_and_dlq(monkeypatch: pytest.MonkeyPatch
         def basic_nack(self, delivery_tag: int, requeue: bool) -> None:
             nacked.append((delivery_tag, requeue))
 
-        def basic_consume(self, queue: str, on_message_callback, auto_ack: bool) -> None:
+        def basic_consume(
+            self, queue: str, on_message_callback, auto_ack: bool
+        ) -> None:
             assert auto_ack is False
-            body = json.dumps({"batch_id": "poison-1", "source": "cricketdata_demo", "file_path": str(tmp_path / "missing.json")}).encode()
+            body = json.dumps(
+                {
+                    "batch_id": "poison-1",
+                    "source": "cricketdata_demo",
+                    "file_path": str(tmp_path / "missing.json"),
+                }
+            ).encode()
             # Attempt 1 -> republish with x-retry-count=1 + ack original
-            on_message_callback(self, FakeMethod(1), FakeProps({"x-retry-count": 0}), body)
+            on_message_callback(
+                self, FakeMethod(1), FakeProps({"x-retry-count": 0}), body
+            )
             # Attempt 2 -> republish with x-retry-count=2 + ack original
-            on_message_callback(self, FakeMethod(2), FakeProps(republished[-1]["headers"]), body)
+            on_message_callback(
+                self, FakeMethod(2), FakeProps(republished[-1]["headers"]), body
+            )
             # Attempt 3 -> basic_nack(requeue=False) to DLX -> batches.dlq
-            on_message_callback(self, FakeMethod(3), FakeProps(republished[-1]["headers"]), body)
+            on_message_callback(
+                self, FakeMethod(3), FakeProps(republished[-1]["headers"]), body
+            )
 
     class FakeConn:
         is_open = False
@@ -560,8 +894,12 @@ def test_worker_manual_ack_three_retries_and_dlq(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(worker_main, "get_settings", lambda: cfg)
     monkeypatch.setattr(worker_main, "start_http_server", lambda _port: None)
-    monkeypatch.setattr(worker_main, "declare_rabbitmq_topology", lambda _ch, _cfg: None)
-    monkeypatch.setattr(worker_main, "publish_redis_event", lambda _ev, settings=None: None)
+    monkeypatch.setattr(
+        worker_main, "declare_rabbitmq_topology", lambda _ch, _cfg: None
+    )
+    monkeypatch.setattr(
+        worker_main, "publish_redis_event", lambda _ev, settings=None: None
+    )
     monkeypatch.setattr(worker_main, "connect_rabbitmq", lambda _cfg: FakeConn())
     monkeypatch.setattr(worker_main.signal, "signal", fake_signal)
 
@@ -572,7 +910,9 @@ def test_worker_manual_ack_three_retries_and_dlq(monkeypatch: pytest.MonkeyPatch
         raise RuntimeError("stop test loop")
 
     monkeypatch.setattr(FakeChannel, "basic_consume", consume_and_stop)
-    monkeypatch.setattr(worker_main.time, "sleep", lambda _s: (_ for _ in ()).throw(SystemExit(0)))
+    monkeypatch.setattr(
+        worker_main.time, "sleep", lambda _s: (_ for _ in ()).throw(SystemExit(0))
+    )
 
     from prometheus_client import REGISTRY
 
@@ -651,7 +991,9 @@ def test_api_budget_sync_and_intrabatch_wicket_detection(tmp_path: Path) -> None
             ]
         }
     ).encode()
-    b = _stage_raw_bytes(db, cfg, source="cricketdata", raw_bytes=raw, extension="json", publish=False)
+    b = _stage_raw_bytes(
+        db, cfg, source="cricketdata", raw_bytes=raw, extension="json", publish=False
+    )
     out = process_batch_payload(db, cfg, b, publish_event=False)
     assert out["inserted"] == 2
     assert len(out["wicket_events"]) == 1
@@ -685,7 +1027,13 @@ def test_api_metrics_middleware_and_route_template_labels(
 
 
 def test_grafana_dashboard_json_and_valid_rabbitmq_metric_names() -> None:
-    dashboard_path = Path(__file__).resolve().parent.parent / "grafana" / "provisioning" / "dashboards" / "cricket_hub_health.json"
+    dashboard_path = (
+        Path(__file__).resolve().parent.parent
+        / "grafana"
+        / "provisioning"
+        / "dashboards"
+        / "cricket_hub_health.json"
+    )
     text = dashboard_path.read_text(encoding="utf-8")
     assert "rabbitmq_queue_messages_unacknowledged" not in text
     assert "rabbitmq_queue_messages_published_total" not in text

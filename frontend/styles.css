@@ -35,6 +35,7 @@ button,input{font:inherit;color:inherit}
 .pill::before,.chip::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
 .pill[data-state=live]::before,.chip[data-s=live]::before{background:var(--mint);animation:ping 1.8s infinite}
 .pill[data-state=demo]::before{background:var(--yellow)}
+.pill[data-state=polling]::before{background:var(--yellow);animation:ping 1.8s infinite}
 .pill[data-state=down]::before,.chip[data-s=stalled]::before{background:var(--yellow)}
 @keyframes ping{from{box-shadow:0 0 0 0 #34d39988}to{box-shadow:0 0 0 9px #34d39900}}
 .btn{background:#ffffff0f;border:1px solid var(--line);border-radius:99px;padding:7px 15px;cursor:pointer;font-weight:600;font-size:.84rem;transition:background .25s,color .25s,border-color .25s,transform .2s var(--ease)}

@@ -32,7 +32,7 @@
 Imagine running a **live TV cricket commentary room**:
 
 1. **Reporters** check match scores every 5 minutes from two online sports services and a folder of past match spreadsheets.
-2. They **never scribble over or change** what they receive — they place an exact copy into a filing cabinet so nothing is ever lost and any update can be re-checked later.
+2. They retain the received payload for replay. If CricketData echoes the API credential in its response, the credential field is removed before the payload is staged.
 3. They drop a small ticket for each update into a **waiting line** (a queue).
 4. **Four helpers** (workers) pick up tickets from the line one by one. Each helper checks for mistakes, fixes messy team names, calculates useful numbers like run rate, and neatly files the result into a **cloud notebook** (our database).
 5. If a helper accidentally steps out or crashes, **nothing is lost** — the ticket goes right back into the waiting line for another helper to finish. If a ticket is badly broken 3 times in a row, it gets moved to a special **"needs review" tray** (the dead-letter queue) instead of blocking everyone else.
@@ -122,7 +122,7 @@ Both queues show durable (`D`) and `running`, with `0` stuck messages when worke
 ```mermaid
 flowchart LR
     A["Cricket APIs +<br/>CSV Past Results"] --> B["Ingestor<br/>(Runs every 5 min)"]
-    B --> C["Staging Folder<br/>(Exact raw copies)"]
+    B --> C["Staging Folder<br/>(Raw payloads; echoed key removed)"]
     B --> D["RabbitMQ Queue<br/>(batches.raw)"]
     D --> E["4 Worker Helpers<br/>(Clean & verify)"]
     D -. "After 3 failures" .-> DLQ["Review Tray<br/>(batches.dlq)"]
@@ -134,8 +134,8 @@ flowchart LR
 ```
 
 **Step by step in simple words:**
-1. **Collect (`ingestor`):** Every 5 minutes, our automatic collector checks both cricket APIs and the `data/inbox/` folder for CSV files. It never edits the data it gets, and syncs `api_budget` with CricketData's reported `info.hitsToday` so daily quota is never exceeded.
-2. **Save a backup (`data/staging/`):** The exact original response is saved as a raw file and listed in the `batches` table so we always have proof of what arrived and can replay it anytime.
+1. **Collect (`ingestor`):** Every 5 minutes, our automatic collector checks both cricket APIs and the `data/inbox/` folder for CSV files. It preserves provider match data and syncs `api_budget` with CricketData's reported `info.hitsToday`; an echoed `apikey` is removed before staging, and requests stop at the configured daily cap.
+2. **Save a backup (`data/staging/`):** The provider payload is staged for replay and listed in `batches`. CricketData's echoed `apikey` field is removed before staging so credentials are not persisted with the match data.
 3. **Stand in line (`rabbitmq`):** Exchange `cricket.events` (direct, durable) routes one persistent message per batch into `batches.raw` (`prefetch_count=1`).
 4. **Clean & save (`worker × 4`):** Four identical workers pick tickets off the line, clean the data, reject bad numbers, batch-upsert clean rows into Supabase PostgreSQL (minimizing network round trips over a health-checked connection pool with TCP keepalives), and **only check off (*ack*) the ticket AFTER the database confirms it is saved**.
 5. **Handle trouble (`batches.dlq`):** If a file is broken or unreadable, the worker republishes with `x-retry-count` up to **`MAX_BATCH_RETRIES=3`**, then calls `basic_nack(requeue=False)` so RabbitMQ routes it through `dlx.batches` into `batches.dlq` without blocking healthy matches.
@@ -150,7 +150,7 @@ flowchart LR
 
 | Source | What It Gives Us | Key / Limit |
 |---|---|---|
-| **CricketData API** | Live matches, runs, wickets, overs, venues, and results | Free key required — **hard limit of 100 calls per day**, tracked in the `api_budget` table so we never go over |
+| **CricketData API** | Live matches, runs, wickets, overs, venues, and results | API key required — the app enforces a configurable default of **100 calls per UTC day**; provider-plan limits may be lower |
 | **SportScore API** | Extra live match listings and match status | No key needed — shows required *"Powered by SportScore"* link on the website |
 | **CSV Inbox Folder** (`data/inbox/*.csv`) | Past match results (date, teams, venue, winner) | Local file — unchanged files are skipped automatically so they aren't processed twice |
 | **Recorded Replay Files** (`data/inbox/recorded/`, `demo_sequence/`) | Saved sample matches labelled `*_recorded` / `*_demo` in `batches` and UI | Uses **0 API hits** when `ENABLE_LIVE_EXTERNAL_APIS=false` (also fallback if an API fails) |
@@ -190,7 +190,7 @@ All data lives in **Supabase PostgreSQL** (a free cloud database). The schema is
 | Table Name | Simple Meaning | Key Rule |
 |---|---|---|
 | **`batches`** | Receipt book for every raw file received | Tracks source, file path, status (`staged` → `queued` → `processing` → `completed` or `dead_letter`), retries, and row counts |
-| **`api_budget`** | Daily click counter for CricketData | Guarantees we stop calling CricketData after **100 hits per day** |
+| **`api_budget`** | Daily click counter for CricketData | Enforces the configured per-UTC-day application cap (default **100**) and syncs provider `hitsToday` |
 | **`matches`** | One summary card per cricket match | Stores teams, stadium/venue, format (`T20`, `ODI`, `TEST`), target, winner, and last update time |
 | **`score_updates`** | Timeline of every clean score update | Protected by **`UNIQUE (match_id, innings, legal_balls)`** — duplicates are blocked automatically using `INSERT ... ON CONFLICT DO NOTHING` |
 
@@ -262,7 +262,7 @@ docker compose down
 |---|---|---|
 | `DATABASE_URL` | **Required** for `distributed` | Supabase PostgreSQL URI (`?sslmode=require`; port `6543` for Vercel, `5432`/`6543` for Docker) |
 | `CRICKETDATA_API_KEY` | Optional | Free key for CricketData.org live scores |
-| `CRICKETDATA_DAILY_LIMIT` | `100` | Daily hit cap enforced in `api_budget` (synced with provider `info.hitsToday`) |
+| `CRICKETDATA_DAILY_LIMIT` | `100` | Application-side daily cap in `api_budget` (synced with provider `info.hitsToday`); keep at or below your plan quota |
 | `SPORTSCORE_API_URL` | Public widget URL | No-key SportScore live match listings feed |
 | `ENABLE_LIVE_EXTERNAL_APIS` | `false` | Set `true` to poll real external APIs; `false` replays recorded inbox samples (`0` API hits) |
 | `RABBITMQ_URL` | `amqp://guest:guest@rabbitmq:5672/%2F` | Internal Docker AMQP broker URI |
@@ -272,8 +272,8 @@ docker compose down
 | `REDIS_URL` / `REDIS_CHANNEL` | `redis://redis:6379/0` / `cricket:score_updates` | Redis Pub/Sub connection and channel |
 | `STAGING_DIR` / `INBOX_DIR` | `data/staging` / `data/inbox` | Raw staging and CSV/recorded inbox paths (Docker mounts `/data/...`) |
 | `RUNTIME_MODE` | `distributed` | `distributed` (Docker), `local` (sandbox fallback), or `serverless` (Vercel) |
-| `BACKEND_API_URL` | Empty | Optional public HTTPS URL of a distributed FastAPI backend for Vercel frontend |
-| `CORS_ORIGINS` | `*` (when empty) | Optional comma-separated allowed origins for FastAPI CORS |
+| `BACKEND_API_URL` | Empty | Set in Vercel's Production/Preview environments to the public HTTPS URL of the separately hosted distributed FastAPI backend |
+| `CORS_ORIGINS` | `*` (when empty) | Set on the FastAPI host to the exact comma-separated Vercel site origins; empty is intended for local development |
 | `PROMETHEUS_URL` | `http://prometheus:9090` | Internal Prometheus URL queried for live worker instance status |
 | `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` | `admin` / `cricket-hub-admin` | Local Grafana login credentials (override in production) |
 | `STALE_MATCH_SECONDS` | `300` | Threshold before a live match without new score rows is flagged stalled |
@@ -331,8 +331,14 @@ This is a **clearly labelled single-process fallback** (in-process simulated que
 **Live URL:** https://live-cricket-hub-five.vercel.app/
 
 Vercel hosts the static frontend (`frontend/`) and a lightweight `/api/*` serverless gateway (`api/index.py`):
-- **Connected to a distributed backend (when `BACKEND_API_URL` is set):** Set **`BACKEND_API_URL`** (Vercel env var) or `backendUrl` in `frontend/config.js` to the public HTTPS URL of a deployed Docker Compose FastAPI backend. The browser connects directly via REST + `wss://.../ws/scores`.
+- **Connected to a distributed backend (when `BACKEND_API_URL` is set):** Set **`BACKEND_API_URL`** in Vercel's Production and Preview environment variables to the public HTTPS base URL of a separately hosted FastAPI API service. Set **`CORS_ORIGINS`** on that backend to the exact Vercel site origin(s), including any preview origin that should be allowed. The browser connects directly to the backend over REST and `wss://.../ws/scores`; a WebSocket disconnect switches the page to HTTP snapshot polling while reconnect attempts continue.
 - **Current public deployment (`BACKEND_API_URL` is unset — standalone serverless fallback):** Runs clearly labelled HTTP polling (20s), inline execution (`serverless-inline (not RabbitMQ)`, `workers_up: 0`), and ephemeral `/tmp` staging backed by Supabase PostgreSQL (`DATABASE_URL` port `6543` Transaction pooler). It does **not** run scheduled cron ingestion, persistent raw staging, RabbitMQ workers, Redis Pub/Sub, WebSockets, Prometheus, or Grafana.
+
+Vercel hosts the static frontend (`frontend/`) and optional lightweight `/api/*` serverless fallback gateway. It does **not** host RabbitMQ, Redis, the scheduled ingestor, the four workers, persistent staging, Prometheus, or Grafana. Run those services (and the FastAPI backend) on a separate Docker-capable host with persistent storage and a public HTTPS/WSS endpoint. Do not expose RabbitMQ, Redis, PostgreSQL, Prometheus, or Grafana publicly just to connect the frontend.
+
+To enable genuine external ingestion on the distributed backend, configure **`ENABLE_LIVE_EXTERNAL_APIS=true`** and **`CRICKETDATA_API_KEY`** in the ingestor's environment, with **`CRICKETDATA_DAILY_LIMIT`** set at or below the provider's remaining quota. The app polls on the existing five-minute ingestor schedule. With the flag disabled, or when credentials, provider service, response, network, or quota fail, the ingestor uses the recorded files when available; the CricketData budget cap also falls back to the recorded sample without issuing another request. SportScore is a public listings feed; its current widget response provides match/status metadata, not numeric score updates. No live score is synthesized from that feed.
+
+The Vercel serverless gateway is a clearly labelled fallback, not a substitute for the distributed pipeline. Its Supabase `DATABASE_URL` is needed only if the fallback gateway itself is enabled; setting `BACKEND_API_URL` makes the browser use the separately hosted backend.
 
 | Feature | Local Docker Compose (Official) | Vercel Deployment (Current Fallback) |
 |---|---|---|
@@ -375,18 +381,20 @@ docker exec cricket-rabbitmq rabbitmqctl purge_queue batches.dlq
 python -m pytest -v
 ```
 
-All **19 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap + provider `hitsToday` sync, super-over live status + Test format detection, intrabatch sequential wicket detection, live/stall timestamps, CricketData error fallback, PostgreSQL requirement in distributed mode, live/recorded/historical source labels, manual ack + 3-attempt retry + DLQ routing, FastAPI HTTP metrics & bounded route templates, REST endpoint error handling, Grafana dashboard JSON & RabbitMQ metric names, WebSocket streaming, and serverless fallback metadata). GitHub Actions CI (`.github/workflows/ci.yml`) runs Ruff lint, syntax checks, `pytest`, `node --check`, `docker compose config`, and Grafana JSON validation on every push and PR to `main`.
+All **27 automated tests** pass (including mocked CricketData and SportScore requests, request parameters, echoed-key redaction, invalid credentials, rate limits, timeouts, malformed responses, quota fallback, and the existing pipeline, DLQ, WebSocket, and serverless cases). GitHub Actions CI (`.github/workflows/ci.yml`) runs Ruff lint, syntax checks, `pytest`, `node --check`, `docker compose config`, and Grafana JSON validation on every push and PR to `main`.
 
 ### Verified Live Results (Docker Compose + Supabase PostgreSQL)
 
+These are live checks of the local Docker/Supabase environment, not claims that Vercel hosts or is connected to that infrastructure. Values such as queue depth and API budget change over time.
+
 | Check | Verified Result |
 |---|---|
-| Automated tests (`python -m pytest -v`) | **19 passed**, 1 Starlette/AnyIO deprecation warning |
+| Automated tests (`python -m pytest -v`) | **27 passed**, 1 Starlette/AnyIO deprecation warning |
 | Stack health (`docker compose ps`) | All **10** containers up (`api`, `ingestor`, `rabbitmq`, `redis`, `worker × 4` healthy; `prometheus`, `grafana` running; host ports bound to `127.0.0.1`) |
-| Scheduled ingestion (`ingestor`) | Cron runs every 5 min automatically; `api_budget` synced with CricketData `info.hitsToday` (`88/100`) |
+| Scheduled ingestion (`ingestor`) | The most recent live CricketData response was successful (`25` matches, provider-reported `hitsToday=100`); its batch completed in the worker pipeline. The application-side budget is now exhausted (`100/100`), so no further CricketData request is made today and the recorded fallback is used. |
 | Worker DB write optimization | Batched multi-row upserts cut CricketData batch duration from **~24.5s** to **~3–5s** (`ConnectionPool` with `check_connection` + TCP keepalives prevents `SSL SYSCALL` EOF drops) |
-| Live WebSocket + Redis Pub/Sub burst | `ws://localhost:8000/ws/scores` connected (`distributed`, `supabase_postgres`) and received **8/8** burst events across all **4** distinct worker containers within **0.12s** after queuing |
-| Idempotency | 2 replays of a burst batch left `score_updates` unchanged (**316 → 316 rows**) |
+| Live WebSocket + Redis Pub/Sub | Browser connected to `ws://localhost:8000/ws/scores`; a recorded test batch completed and its worker event appeared in the browser over the Redis-backed WebSocket. |
+| Idempotency | The test batch completed with `0` newly inserted score rows, `2` duplicates, `0` rejected rows, and `0` retries. |
 | Fault tolerance (DLQ + alert) | Poison batch retried **3×** → `batches.dlq` (`1` msg), DB `status=dead_letter, retries=3`, WS `batch_dead_letter` event received, Prometheus `DeadLetterGrowing` transitioned to `pending` (`1`), then purged cleanly |
 | Observability (Prometheus & Grafana) | All **6/6** Prometheus targets `up`; Grafana `11.3.1` dashboard v2 (`15` panels, **35/35** PromQL queries returning live non-empty data); `cricket_hub_worker_up` no longer leaked on `api:8000/metrics` |
 | Vercel deployment | `https://live-cricket-hub-five.vercel.app/` — verified HTTP `200` in standalone serverless fallback mode (`is_fallback: true`, `uses_rabbitmq: false`, `uses_redis: false`, `staging_persistent: false`, `supabase_postgres`) |

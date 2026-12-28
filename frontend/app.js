@@ -7,6 +7,7 @@
   let results = [], selected = null, alerts = [], latestBatchId = null, lastSnapshot = null, runtimeInfo = null;
   let apiBase = "";
   let toastTimer = null;
+  let pollingTimer = null, pollingLabel = "HTTP polling";
   const apiUrl = path => `${apiBase}${path}`;
   const isRecordedMatch = m => /recorded|demo/i.test(m?.source_attribution || "");
   function normalizeBackendUrl(raw) {
@@ -465,10 +466,21 @@
 
   let retry = 1000;
   function connect(wsUrl) {
-    const ws = new WebSocket(wsUrl);
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      console.error("WebSocket connection could not start:", err);
+      if (!pollingTimer) setConn("down", "WebSocket unavailable · Retrying");
+      startPollingFallback("HTTP fallback");
+      setTimeout(() => connect(wsUrl), retry);
+      retry = Math.min(retry * 2, 30000);
+      return;
+    }
     let pingTimer = null;
     ws.onopen = () => {
       retry = 1000;
+      stopPollingFallback();
       if (runtimeInfo?.runtime_mode === "local") setConn("demo", "Local fallback · Simulated WS");
       else setConn("live", "Connected · WS");
       pingTimer = setInterval(() => {
@@ -478,10 +490,12 @@
     ws.onmessage = e => { try { handle(JSON.parse(e.data)); } catch (err) { console.error("Bad message", err); } };
     ws.onclose = () => {
       if (pingTimer) clearInterval(pingTimer);
-      setConn("down", `Disconnected. Retrying in ${retry / 1000}s`);
+      if (!pollingTimer) setConn("down", `Disconnected · retrying WS in ${retry / 1000}s`);
+      startPollingFallback("HTTP fallback");
       setTimeout(() => connect(wsUrl), retry);
       retry = Math.min(retry * 2, 30000);
     };
+    ws.onerror = () => ws.close();
   }
 
   async function fetchSnapshotOnce() {
@@ -491,9 +505,39 @@
     applySnapshot(snap);
   }
 
-  function startStaticDemo() {
-    setConn("demo", "Demo replay");
+  async function pollSnapshot() {
+    try {
+      await fetchSnapshotOnce();
+      if (pollingTimer) setConn("polling", `Connected · ${pollingLabel}`);
+    } catch (err) {
+      console.error("Snapshot polling failed:", err);
+      if (pollingTimer) setConn("down", "Backend unavailable · Retrying");
+    }
+  }
+
+  function startPollingFallback(label) {
+    pollingLabel = label;
+    if (pollingTimer) return;
+    setConn("polling", `Connecting · ${label}`);
+    pollSnapshot();
+    pollingTimer = setInterval(
+      () => document.visibilityState === "visible" && pollSnapshot(),
+      20000
+    );
+  }
+
+  function stopPollingFallback() {
+    if (!pollingTimer) return;
+    clearInterval(pollingTimer);
+    pollingTimer = null;
+  }
+
+  function startStaticDemo(backendUnavailable = false) {
+    setConn(backendUnavailable ? "down" : "demo", backendUnavailable ? "Backend unavailable · Demo replay" : "Demo replay");
     $("demoNote").hidden = false;
+    $("demoNote").textContent = backendUnavailable
+      ? "Backend unavailable. Showing a clearly labelled offline demo; start the backend to load persisted scores."
+      : "Demo replay with made-up scores and results. It runs much faster than the 5-minute ingest cycle.";
     $("scaleNote").textContent = "Offline demo mode — start Docker Compose or local_preview.py for live pipeline controls.";
     const demo = window.startDemo(handle), btn = $("pause");
     btn.hidden = false;
@@ -502,14 +546,14 @@
 
   /* ---------- pipeline explainer ---------- */
   const stages = [
-    ["Sources", "Two cricket APIs and a CSV inbox. CricketData allows 100 hits a day."],
-    ["Ingestor", "A cron job runs every 5 minutes, saves each response as received and never cleans it."],
+    ["Sources", "Two cricket APIs and a CSV inbox. CricketData uses the configured daily request cap."],
+    ["Ingestor", "A cron job runs every 5 minutes and stages provider data with echoed credentials removed."],
     ["Staging", "Raw files are kept and tracked in the batches table, so any batch can be replayed."],
     ["RabbitMQ", "One message per batch. A batch that fails 3 times moves to the dead-letter queue."],
     ["4 workers", "Validate, clean and remove duplicates. They acknowledge only after the write succeeds."],
     ["Supabase", "A unique key on match, innings and ball count means a repeat adds no row."],
     ["Redis", "Workers publish an event after each batch."],
-    ["FastAPI", "Pushes the event over one WebSocket per browser, so this page never polls."]
+    ["FastAPI", "Pushes events over WebSocket; the page falls back to HTTP snapshot polling if needed."]
   ];
   $("pipeline").innerHTML = stages.map(([n], i) => `<li style="--i:${i}"><button type="button" data-i="${i}">${n}</button></li>`).join("");
   for (const ev of ["pointerover", "focusin", "click"])
@@ -549,7 +593,9 @@
       return;
     }
     try {
+      const presetRaw = String(cfg.backendUrl || "").trim();
       const preset = normalizeBackendUrl(cfg.backendUrl);
+      if (presetRaw && !preset) throw new Error("Configured backend URL is invalid");
       if (preset) {
         apiBase = preset;
         const remoteRes = await fetch(apiUrl("/api/config"));
@@ -559,12 +605,14 @@
         const res = await fetch("/api/config");
         if (!res.ok) throw new Error("No backend");
         runtimeInfo = await res.json();
+        const backendRaw = String(runtimeInfo.backend_url || "").trim();
         const envBackend = normalizeBackendUrl(runtimeInfo.backend_url);
+        if (backendRaw && !envBackend) throw new Error("Configured backend URL is invalid");
         if (envBackend && envBackend !== location.origin) {
           apiBase = envBackend;
           const remoteRes = await fetch(apiUrl("/api/config"));
-          if (remoteRes.ok) runtimeInfo = await remoteRes.json();
-          else apiBase = "";
+          if (!remoteRes.ok) throw new Error("Configured backend is unreachable");
+          runtimeInfo = await remoteRes.json();
         }
       }
       renderObsLinks();
@@ -576,12 +624,11 @@
         const basePath = apiBase ? target.pathname.replace(/\/+$/, "") : "";
         connect(`${proto}//${target.host}${basePath}/ws/scores`);
       } else {
-        setConn("demo", "Serverless fallback · Polling");
-        await fetchSnapshotOnce();
-        setInterval(() => document.visibilityState === "visible" && fetchSnapshotOnce(), 20000);
+        startPollingFallback("Serverless polling");
       }
-    } catch {
-      startStaticDemo();
+    } catch (err) {
+      console.error("Backend startup failed:", err);
+      startStaticDemo(true);
     }
   }
 

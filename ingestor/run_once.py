@@ -4,7 +4,7 @@ Responsibilities (Proposal Section 3 & 5):
 1. Check `api_budget` daily counter; stop calling CricketData API at 100 hits/day.
 2. Call CricketData API & SportScore API (or replay recorded inbox files when configured/offline).
 3. Scan CSV inbox folder for past match results and replayable files.
-4. NEVER clean data: persist raw payload verbatim to `staging` volume and record in `batches`.
+4. Preserve provider match data in `staging` and record it in `batches`; never persist echoed API credentials.
 5. Publish one message per batch to RabbitMQ (`batches.raw`) and exit.
 """
 
@@ -47,7 +47,10 @@ def _stage_raw_bytes(
 ) -> dict[str, Any]:
     """Save verbatim raw bytes into staging and enqueue one message per batch."""
     settings.staging_dir.mkdir(parents=True, exist_ok=True)
-    bid = batch_id or f"{source}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    bid = (
+        batch_id
+        or f"{source}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    )
     staged_file = settings.staging_dir / f"{bid}.{extension}"
     staged_file.write_bytes(raw_bytes)
 
@@ -79,49 +82,108 @@ def _stage_raw_bytes(
     }
 
 
+def _external_api_failure_reason(exc: Exception) -> str:
+    """Return a useful provider error category without logging URLs or response bodies."""
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if status_code in (401, 403):
+        return "provider rejected credentials"
+    if status_code == 429:
+        return "provider rate limit or quota exhausted"
+    if isinstance(exc, httpx.TimeoutException):
+        return "request timed out"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {status_code}"
+    if isinstance(exc, httpx.HTTPError):
+        return "network request failed"
+    if isinstance(exc, json.JSONDecodeError):
+        return "malformed JSON response"
+    if isinstance(exc, RuntimeError):
+        return str(exc)
+    if isinstance(exc, ValueError):
+        return "malformed response"
+    return type(exc).__name__
+
+
 def collect_cricketdata(
     db: DatabaseClient, settings: Settings, *, publish: bool = True
 ) -> list[dict[str, Any]]:
-    """Call CricketData API if under 100 hits/day; otherwise fall back or skip."""
+    """Call CricketData within its configured daily budget, otherwise replay a recorded sample."""
     staged: list[dict[str, Any]] = []
+    raw_content: bytes | None = None
     if settings.enable_live_external_apis and settings.cricketdata_api_key:
         allowed, hits = db.try_consume_api_budget()
         if not allowed:
             logger.warning(
-                "CricketData daily budget exhausted (%s/%s hits). Skipping live API call.",
+                "CricketData daily budget exhausted (%s/%s hits). Using recorded fallback.",
                 hits,
                 settings.cricketdata_daily_limit,
             )
-            return staged
-
-        try:
-            resp = httpx.get(
-                settings.cricketdata_api_url,
-                params={"apikey": settings.cricketdata_api_key, "offset": 0},
-                timeout=12.0,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            if isinstance(payload, dict) and isinstance(payload.get("info"), dict):
-                provider_hits = payload["info"].get("hitsToday")
-                if isinstance(provider_hits, int) and provider_hits > hits:
-                    hits = db.sync_api_budget(provider_hits)
-            if isinstance(payload, dict) and payload.get("status") == "failure":
-                raise RuntimeError(f"CricketData returned failure: {payload.get('reason', 'unknown')}")
+        else:
+            try:
+                resp = httpx.get(
+                    settings.cricketdata_api_url,
+                    params={"apikey": settings.cricketdata_api_key, "offset": 0},
+                    timeout=12.0,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                if not isinstance(payload, dict):
+                    raise ValueError("CricketData response must be an object")
+                if isinstance(payload.get("info"), dict):
+                    provider_hits = payload["info"].get("hitsToday")
+                    if type(provider_hits) is int and provider_hits > hits:
+                        hits = db.sync_api_budget(provider_hits)
+                if str(payload.get("status", "")).lower() == "failure":
+                    provider_reason = str(payload.get("reason") or "").lower()
+                    if any(
+                        term in provider_reason
+                        for term in ("key", "auth", "credential", "unauthor")
+                    ):
+                        raise RuntimeError("provider rejected credentials")
+                    if any(
+                        term in provider_reason
+                        for term in ("quota", "limit", "hit", "block")
+                    ):
+                        raise RuntimeError("provider rate limit or quota exhausted")
+                    raise RuntimeError("provider reported an API failure")
+                if not isinstance(payload.get("data"), list):
+                    raise ValueError("CricketData response must contain a data list")
+                # CricketData echoes the query credential in its response envelope.
+                payload.pop("apikey", None)
+                raw_content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            except (
+                httpx.HTTPError,
+                json.JSONDecodeError,
+                RuntimeError,
+                ValueError,
+            ) as exc:
+                logger.warning(
+                    "CricketData request failed (%s). Using recorded fallback if available.",
+                    _external_api_failure_reason(exc),
+                )
+            else:
+                logger.info(
+                    "CricketData API call succeeded (%s/%s daily hits)",
+                    hits,
+                    settings.cricketdata_daily_limit,
+                )
+        if raw_content is not None:
             staged.append(
                 _stage_raw_bytes(
                     db,
                     settings,
                     source="cricketdata",
-                    raw_bytes=resp.content,
+                    raw_bytes=raw_content,
                     extension="json",
                     publish=publish,
                 )
             )
-            logger.info("CricketData API call succeeded (%s/%s daily hits)", hits, settings.cricketdata_daily_limit)
             return staged
-        except Exception as exc:
-            logger.error("CricketData API error: %s. Falling back to recorded sample if available.", exc)
+    elif settings.enable_live_external_apis:
+        logger.warning(
+            "CricketData API key is not configured. Using recorded fallback."
+        )
 
     recorded = settings.inbox_dir / "recorded" / "cricketdata_live_sample.json"
     if recorded.exists():
@@ -148,6 +210,22 @@ def collect_sportscore(
         try:
             resp = httpx.get(settings.sportscore_api_url, timeout=12.0)
             resp.raise_for_status()
+            payload = resp.json()
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("matches"), list)
+                or (
+                    payload["matches"]
+                    and not any(isinstance(row, dict) for row in payload["matches"])
+                )
+            ):
+                raise ValueError("SportScore response must contain a matches list")
+        except (httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
+            logger.warning(
+                "SportScore request failed (%s). Using recorded fallback if available.",
+                _external_api_failure_reason(exc),
+            )
+        else:
             staged.append(
                 _stage_raw_bytes(
                     db,
@@ -159,8 +237,6 @@ def collect_sportscore(
                 )
             )
             return staged
-        except Exception as exc:
-            logger.warning("SportScore live API unavailable (%s); replaying recorded sample.", exc)
 
     recorded = settings.inbox_dir / "recorded" / "sportscore_live_sample.json"
     if recorded.exists():
@@ -235,7 +311,9 @@ def _detect_json_source(raw_bytes: bytes) -> str:
         if isinstance(parsed, dict) and ("matches" in parsed or "home" in parsed):
             return "sportscore"
     except Exception as exc:
-        logger.debug("Could not auto-detect JSON source; falling back to recorded_json: %s", exc)
+        logger.debug(
+            "Could not auto-detect JSON source; falling back to recorded_json: %s", exc
+        )
     return "recorded_json"
 
 
@@ -280,7 +358,9 @@ def stage_demo_sequence(
 
     staged: list[dict[str, Any]] = []
     messages: list[dict[str, Any]] = []
-    files = sorted(p for p in seq_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json")
+    files = sorted(
+        p for p in seq_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"
+    )
     should_publish_rmq = publish and cfg.runtime_mode == "distributed"
     cfg.staging_dir.mkdir(parents=True, exist_ok=True)
     for idx in range(limit):
@@ -327,8 +407,12 @@ def main() -> int:
         default="all",
         help="Ingestion mode to execute",
     )
-    parser.add_argument("--count", type=int, default=8, help="Number of batches for demo-burst")
-    parser.add_argument("--file", type=str, default="", help="Path to raw file for replay-file")
+    parser.add_argument(
+        "--count", type=int, default=8, help="Number of batches for demo-burst"
+    )
+    parser.add_argument(
+        "--file", type=str, default="", help="Path to raw file for replay-file"
+    )
     parser.add_argument(
         "--archive-inbox",
         action="store_true",
@@ -338,9 +422,16 @@ def main() -> int:
 
     cfg = get_settings()
     if args.mode == "all":
-        run_ingest_cycle(cfg, include_apis=True, include_inbox=True, archive_inbox=args.archive_inbox)
+        run_ingest_cycle(
+            cfg, include_apis=True, include_inbox=True, archive_inbox=args.archive_inbox
+        )
     elif args.mode == "inbox":
-        run_ingest_cycle(cfg, include_apis=False, include_inbox=True, archive_inbox=args.archive_inbox)
+        run_ingest_cycle(
+            cfg,
+            include_apis=False,
+            include_inbox=True,
+            archive_inbox=args.archive_inbox,
+        )
     elif args.mode == "demo-burst":
         stage_demo_sequence(cfg, limit=args.count)
     elif args.mode == "replay-file":
@@ -353,7 +444,9 @@ def main() -> int:
         raw = p.read_bytes()
         ext = p.suffix.lstrip(".") or "json"
         source = "csv_inbox" if ext == "csv" else _detect_json_source(raw)
-        _stage_raw_bytes(db, cfg, source=source, raw_bytes=raw, extension=ext, publish=True)
+        _stage_raw_bytes(
+            db, cfg, source=source, raw_bytes=raw, extension=ext, publish=True
+        )
     return 0
 
 

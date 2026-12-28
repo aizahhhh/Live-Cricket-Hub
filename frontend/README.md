@@ -4,7 +4,9 @@ Plain HTML, CSS and JavaScript. No build step. Includes two tabs: **Live Scoreca
 
 ## Run
     python -m http.server 5500
-Open http://localhost:5500. With `wsUrl: "auto"` (the default in `config.js`), the page uses the backend if it answers (or the remote URL configured via `BACKEND_API_URL` / `config.js`) and falls back to a clearly labelled serverless polling mode or offline demo if unavailable. On non-local hosts, internal Grafana/Prometheus/RabbitMQ links and credentials are hidden automatically. Open WebSockets send a `"ping"` heartbeat every 25s.
+Open http://localhost:5500. With `wsUrl: "auto"` (the default in `config.js`), the page uses the backend if it answers (or the remote URL returned from Vercel's `BACKEND_API_URL` / supplied in `config.js`). It falls back to HTTP snapshot polling if a backend WebSocket drops, and to a clearly labelled offline demo if startup fails. On non-local hosts, internal Grafana/Prometheus/RabbitMQ links and credentials are hidden automatically. Open WebSockets send a `"ping"` heartbeat every 25s.
+
+For Vercel, set `BACKEND_API_URL` in the Vercel Production and Preview environments to the separate public HTTPS FastAPI URL. On that backend, set `CORS_ORIGINS` to the exact Vercel site origin(s). The distributed API, RabbitMQ, Redis, ingestor, four workers, persistent staging, Prometheus, and Grafana must run on separate infrastructure; Vercel only serves the frontend and optional serverless fallback.
 
 ## Connect to FastAPI
 Set `wsUrl: "ws://localhost:8000/ws/scores"` in `config.js`.
