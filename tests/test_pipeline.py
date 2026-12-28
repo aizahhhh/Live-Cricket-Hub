@@ -566,8 +566,15 @@ def test_worker_manual_ack_three_retries_and_dlq(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(FakeChannel, "basic_consume", consume_and_stop)
     monkeypatch.setattr(worker_main.time, "sleep", lambda _s: (_ for _ in ()).throw(SystemExit(0)))
 
-    with pytest.raises(SystemExit):
-        worker_main.run_worker()
+    from prometheus_client import REGISTRY
+
+    try:
+        with pytest.raises(SystemExit):
+            worker_main.run_worker()
+    finally:
+        if worker_main.WORKER_UP is not None:
+            REGISTRY.unregister(worker_main.WORKER_UP)
+            worker_main.WORKER_UP = None
 
     assert [m["headers"]["x-retry-count"] for m in republished] == [1, 2]
     assert acked == [1, 2]
@@ -576,3 +583,104 @@ def test_worker_manual_ack_three_retries_and_dlq(monkeypatch: pytest.MonkeyPatch
     assert batch is not None
     assert batch["status"] == "dead_letter"
     assert batch["retries"] == 3
+
+
+def test_super_over_status_test_format_and_target_inference() -> None:
+    payload = {
+        "data": [
+            {
+                "id": "super-over-1",
+                "name": "Hyderabad vs Jharkhand",
+                "matchType": "odi",
+                "status": "Match tied  -  Super over in progress...",
+                "teams": ["Hyderabad", "Jharkhand"],
+                "score": [
+                    {"r": 250, "w": 8, "o": 50.0, "inning": "Hyderabad Inning 1"},
+                    {"r": 250, "w": 9, "o": 50.0, "inning": "Jharkhand Inning 2"},
+                ],
+            },
+            {
+                "id": "test-fmt-1",
+                "name": "South Africa vs England, 2nd Test",
+                "status": "Day 3: Stumps",
+                "teams": ["South Africa", "England"],
+                "score": [
+                    {"r": 320, "w": 10, "o": 95.2, "inning": "South Africa Inning 1"},
+                    {"r": 210, "w": 4, "o": 62.0, "inning": "England Inning 2"},
+                ],
+            },
+        ]
+    }
+    res = transform_raw_payload("cricketdata", json.dumps(payload))
+    by_id = {m.match_id: m for m in res.matches}
+    assert by_id["super-over-1"].status == "live"
+    assert by_id["test-fmt-1"].match_format == "TEST"
+    assert by_id["test-fmt-1"].target_runs is None
+
+
+def test_api_budget_sync_and_intrabatch_wicket_detection(tmp_path: Path) -> None:
+    cfg = _make_local_settings(tmp_path)
+    db = DatabaseClient(cfg)
+    db.ensure_schema()
+
+    assert db.try_consume_api_budget(limit=100) == (True, 1)
+    assert db.sync_api_budget(86) == 86
+    assert db.sync_api_budget(10) == 86  # never lowers counter
+    assert db.get_api_budget()["cricketdata_hits"] == 86
+
+    raw = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "m-seq-wk",
+                    "teams": ["PAK", "ENG"],
+                    "status": "live",
+                    "score": [
+                        {"r": 80, "w": 1, "o": 10.0, "inning": "Pakistan Inning 1"},
+                        {"r": 84, "w": 2, "o": 11.0, "inning": "Pakistan Inning 1"},
+                    ],
+                }
+            ]
+        }
+    ).encode()
+    b = _stage_raw_bytes(db, cfg, source="cricketdata", raw_bytes=raw, extension="json", publish=False)
+    out = process_batch_payload(db, cfg, b, publish_event=False)
+    assert out["inserted"] == 2
+    assert len(out["wicket_events"]) == 1
+    assert out["wicket_events"][0]["wickets"] == 2
+
+
+def test_api_metrics_middleware_and_route_template_labels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = _make_local_settings(tmp_path, runtime_mode="local")
+    import server.main as server_main
+
+    server_main.settings = cfg
+    server_main.db = DatabaseClient(cfg)
+    server_main._schema_ready = False
+    server_main._snapshot_cache["ts"] = 0.0
+    server_main._snapshot_cache["data"] = None
+
+    with TestClient(server_main.app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/api/matches/some-match-123/history").status_code == 200
+        metrics_text = client.get("/metrics").text
+        assert "cricket_hub_api_requests_total" in metrics_text
+        assert "cricket_hub_api_request_duration_seconds" in metrics_text
+        assert 'endpoint="/api/matches/{match_id}/history"' in metrics_text
+        assert "some-match-123" not in metrics_text
+        assert "cricket_hub_worker_up" not in metrics_text
+
+
+def test_grafana_dashboard_json_and_valid_rabbitmq_metric_names() -> None:
+    dashboard_path = Path(__file__).resolve().parent.parent / "grafana" / "provisioning" / "dashboards" / "cricket_hub_health.json"
+    text = dashboard_path.read_text(encoding="utf-8")
+    assert "rabbitmq_queue_messages_unacknowledged" not in text
+    assert "rabbitmq_queue_messages_published_total" not in text
+    data = json.loads(text)
+    assert len(data["panels"]) >= 14
+    for panel in data["panels"]:
+        assert "id" in panel and "gridPos" in panel
+        if panel["type"] != "alertlist":
+            assert panel.get("targets"), f"Panel {panel['id']} has no targets"

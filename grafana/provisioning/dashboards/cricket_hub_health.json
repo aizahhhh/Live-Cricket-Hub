@@ -4,14 +4,14 @@
   "tags": ["cricket", "rabbitmq", "pipeline", "observability"],
   "timezone": "utc",
   "schemaVersion": 39,
-  "version": 1,
-  "refresh": "5s",
+  "version": 2,
+  "refresh": "10s",
   "panels": [
     {
       "id": 1,
       "type": "stat",
       "title": "Workers Up",
-      "gridPos": { "h": 5, "w": 5, "x": 0, "y": 0 },
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "count(up{job=\"cricket-workers\"} == 1) or vector(0)", "refId": "A" }
@@ -33,7 +33,7 @@
       "id": 2,
       "type": "stat",
       "title": "Queue Depth (batches.raw)",
-      "gridPos": { "h": 5, "w": 5, "x": 5, "y": 0 },
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "max(rabbitmq_queue_messages_ready{queue=\"batches.raw\"}) or max(cricket_hub_queue_depth) or vector(0)", "refId": "A" }
@@ -52,21 +52,10 @@
       }
     },
     {
-      "id": 3,
-      "type": "stat",
-      "title": "Batches Per Minute",
-      "gridPos": { "h": 5, "w": 5, "x": 10, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "sum(rate(cricket_hub_batches_processed_total{status=\"completed\"}[1m])) * 60 or vector(0)", "refId": "A" }
-      ],
-      "fieldConfig": { "defaults": { "unit": "short", "decimals": 1 } }
-    },
-    {
       "id": 4,
       "type": "stat",
-      "title": "Dead-Letter Count (batches.dlq)",
-      "gridPos": { "h": 5, "w": 5, "x": 15, "y": 0 },
+      "title": "Dead-Letter Queue (batches.dlq)",
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "max(rabbitmq_queue_messages{queue=\"batches.dlq\"}) or max(cricket_hub_dlq_depth) or vector(0)", "refId": "A" }
@@ -84,13 +73,35 @@
       }
     },
     {
+      "id": 3,
+      "type": "stat",
+      "title": "Batches Per Minute (5m avg)",
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "(sum(rate(cricket_hub_batches_processed_total{job=\"cricket-workers\",status=\"completed\"}[5m])) * 60) or vector(0)", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 2 } }
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "Active WebSocket Clients",
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "max(cricket_hub_ws_connections{job=\"cricket-api\"}) or vector(0)", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
+    },
+    {
       "id": 5,
       "type": "gauge",
-      "title": "CricketData API Budget Used (100/day)",
+      "title": "CricketData API Budget (100/day)",
       "gridPos": { "h": 5, "w": 4, "x": 20, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "max(cricket_hub_api_budget_used) or vector(0)", "refId": "A" }
+        { "expr": "max(cricket_hub_api_budget_used{job=\"cricket-api\"}) or vector(0)", "refId": "A" }
       ],
       "fieldConfig": {
         "defaults": {
@@ -110,33 +121,167 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Queue Depth & Dead-Letter Queue Over Time",
+      "title": "RabbitMQ Queue Depth, Unacked & DLQ",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "rabbitmq_queue_messages_ready{queue=\"batches.raw\"}", "legendFormat": "batches.raw ready", "refId": "A" },
-        { "expr": "rabbitmq_queue_messages_unacknowledged{queue=\"batches.raw\"}", "legendFormat": "batches.raw unacked", "refId": "B" },
-        { "expr": "rabbitmq_queue_messages{queue=\"batches.dlq\"}", "legendFormat": "batches.dlq", "refId": "C" }
-      ]
+        { "expr": "rabbitmq_queue_messages_unacked{queue=\"batches.raw\"}", "legendFormat": "batches.raw unacked", "refId": "B" },
+        { "expr": "rabbitmq_queue_messages{queue=\"batches.dlq\"}", "legendFormat": "batches.dlq total", "refId": "C" },
+        { "expr": "rabbitmq_queue_consumers{queue=\"batches.raw\"}", "legendFormat": "batches.raw consumers", "refId": "D" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
+    },
+    {
+      "id": 10,
+      "type": "bargauge",
+      "title": "Worker Replica Status & Processed Batches",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "(sum by (instance) (cricket_hub_batches_processed_total{job=\"cricket-workers\",status=\"completed\"}) and on (instance) (up{job=\"cricket-workers\"} == 1)) or ((up{job=\"cricket-workers\"} == 1) * 0)", "legendFormat": "{{instance}}", "refId": "A" }
+      ],
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        }
+      }
     },
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Worker Throughput & Idempotent Deduplication",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "title": "Worker Throughput, Deduplication & Failures (per min)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(rate(cricket_hub_batches_processed_total{status=\"completed\"}[1m])) * 60", "legendFormat": "Batches/min", "refId": "A" },
-        { "expr": "sum(rate(cricket_hub_rows_inserted_total[1m])) * 60", "legendFormat": "Score rows inserted/min", "refId": "B" },
-        { "expr": "sum(rate(cricket_hub_rows_deduplicated_total[1m])) * 60", "legendFormat": "Duplicates skipped/min", "refId": "C" },
-        { "expr": "sum(rate(cricket_hub_rows_rejected_total[1m])) * 60", "legendFormat": "Rejected invalid rows/min", "refId": "D" }
-      ]
+        { "expr": "sum(rate(cricket_hub_batches_processed_total{job=\"cricket-workers\",status=\"completed\"}[5m])) * 60", "legendFormat": "Batches completed/min", "refId": "A" },
+        { "expr": "(sum(rate(cricket_hub_batches_processed_total{job=\"cricket-workers\",status=\"retrying\"}[5m])) * 60) or vector(0)", "legendFormat": "Retries/min", "refId": "B" },
+        { "expr": "(sum(rate(cricket_hub_dead_letter_batches_total{job=\"cricket-workers\"}[5m])) * 60) or vector(0)", "legendFormat": "Dead-lettered/min", "refId": "C" },
+        { "expr": "sum(rate(cricket_hub_rows_inserted_total{job=\"cricket-workers\"}[5m])) * 60", "legendFormat": "Rows inserted/min", "refId": "D" },
+        { "expr": "sum(rate(cricket_hub_rows_deduplicated_total{job=\"cricket-workers\"}[5m])) * 60", "legendFormat": "Duplicates skipped/min", "refId": "E" },
+        { "expr": "sum(rate(cricket_hub_rows_rejected_total{job=\"cricket-workers\"}[5m])) * 60", "legendFormat": "Rejected invalid/min", "refId": "F" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 2 } }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Worker Batch Processing Latency",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum(rate(cricket_hub_batch_processing_seconds_sum{job=\"cricket-workers\"}[5m])) / clamp_min(sum(rate(cricket_hub_batch_processing_seconds_count{job=\"cricket-workers\"}[5m])), 1e-6)",
+          "legendFormat": "Avg batch latency (5m)",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(cricket_hub_batch_processing_seconds_sum{job=\"cricket-workers\"}) / clamp_min(sum(cricket_hub_batch_processing_seconds_count{job=\"cricket-workers\"}), 1)",
+          "legendFormat": "Cumulative avg latency",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(cricket_hub_batch_processing_seconds_bucket{job=\"cricket-workers\"}[15m])))",
+          "legendFormat": "p95 batch latency (15m)",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "decimals": 2 } }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "FastAPI Request Rate & Errors (req/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 21 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum(rate(cricket_hub_api_requests_total{job=\"cricket-api\",status=~\"2..|3..\"}[5m])) or vector(0)",
+          "legendFormat": "2xx/3xx req/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(cricket_hub_api_requests_total{job=\"cricket-api\",status=~\"4..\"}[5m])) or vector(0)",
+          "legendFormat": "4xx req/s",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(cricket_hub_api_requests_total{job=\"cricket-api\",status=~\"5..\"}[5m])) or vector(0)",
+          "legendFormat": "5xx req/s",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 3 } }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "FastAPI Request Latency",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 21 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum(rate(cricket_hub_api_request_duration_seconds_sum{job=\"cricket-api\"}[5m])) / clamp_min(sum(rate(cricket_hub_api_request_duration_seconds_count{job=\"cricket-api\"}[5m])), 1e-6)",
+          "legendFormat": "Avg HTTP latency (5m)",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(cricket_hub_api_request_duration_seconds_bucket{job=\"cricket-api\"}[5m])))",
+          "legendFormat": "p95 HTTP latency (5m)",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "decimals": 3 } }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "RabbitMQ Message Activity (msg/min)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 29 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(rabbitmq_global_messages_received_total[5m])) * 60", "legendFormat": "Published/received msg/min", "refId": "A" },
+        { "expr": "sum(rate(rabbitmq_global_messages_acknowledged_total{queue_type=\"rabbit_classic_queue\"}[5m])) * 60", "legendFormat": "Acked msg/min", "refId": "B" },
+        { "expr": "sum(rate(rabbitmq_global_messages_redelivered_total[5m])) * 60", "legendFormat": "Redelivered/min", "refId": "C" },
+        { "expr": "sum(rate(rabbitmq_global_messages_dead_lettered_rejected_total[5m])) * 60", "legendFormat": "DLQ rejected/min", "refId": "D" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 2 } }
+    },
+    {
+      "id": 15,
+      "type": "stat",
+      "title": "Pipeline Batches & Match Totals",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 29 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "max(cricket_hub_batches_by_status{status=\"completed\"}) or vector(0)", "legendFormat": "Completed", "refId": "A" },
+        { "expr": "max(cricket_hub_batches_by_status{status=\"dead_letter\"}) or vector(0)", "legendFormat": "Dead-Letter", "refId": "B" },
+        { "expr": "max(cricket_hub_batches_by_status{status=\"retrying\"}) or vector(0)", "legendFormat": "Retrying", "refId": "C" },
+        { "expr": "max(cricket_hub_batches_by_status{status=\"staged\"}) or vector(0)", "legendFormat": "Staged", "refId": "D" },
+        { "expr": "max(cricket_hub_matches_live) or vector(0)", "legendFormat": "Live Matches", "refId": "E" },
+        { "expr": "max(cricket_hub_matches_stalled) or vector(0)", "legendFormat": "Stalled Matches", "refId": "F" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
     },
     {
       "id": 8,
       "type": "alertlist",
       "title": "Pipeline Alerts (WorkerDown, QueueBacklog, DeadLetterGrowing)",
-      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 13 },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 36 },
       "options": {
         "showOptions": "current",
         "maxItems": 20,

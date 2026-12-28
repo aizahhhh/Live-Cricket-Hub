@@ -107,8 +107,18 @@ def _get_pg_pool(dsn: str, max_size: int = 4) -> Any:
                 min_size=1,
                 max_size=max_size,
                 open=True,
-                kwargs={"autocommit": False, "prepare_threshold": None},
-                max_idle=180.0,
+                kwargs={
+                    "autocommit": False,
+                    "prepare_threshold": None,
+                    "connect_timeout": 15,
+                    "keepalives": 1,
+                    "keepalives_idle": 30,
+                    "keepalives_interval": 10,
+                    "keepalives_count": 3,
+                },
+                check=ConnectionPool.check_connection,
+                max_idle=60.0,
+                timeout=30.0,
             )
             _PG_POOLS[dsn] = pool
         return pool
@@ -172,6 +182,11 @@ class DatabaseClient:
                 self.settings.database_url,
                 autocommit=False,
                 prepare_threshold=None,
+                connect_timeout=15,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=3,
             ) as conn:
                 yield conn
 
@@ -245,6 +260,38 @@ class DatabaseClient:
                 row = cur.fetchone()
                 conn.commit()
                 return False, int(row[0]) if row else daily_limit
+
+    def sync_api_budget(self, hits_today: int) -> int:
+        """Raise today's DB hit counter if the external API reports a higher count."""
+        today = _utc_now().date().isoformat()
+        hits = max(0, int(hits_today))
+        with self.connection() as conn:
+            if self.is_sqlite:
+                conn.execute(
+                    """
+                    INSERT INTO api_budget (day, cricketdata_hits) VALUES (?, ?)
+                    ON CONFLICT(day) DO UPDATE SET
+                        cricketdata_hits = MAX(api_budget.cricketdata_hits, excluded.cricketdata_hits)
+                    """,
+                    (today, hits),
+                )
+                row = conn.execute(
+                    "SELECT cricketdata_hits FROM api_budget WHERE day = ?", (today,)
+                ).fetchone()
+                return int(row["cricketdata_hits"]) if row else hits
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO api_budget (day, cricketdata_hits) VALUES (%s, %s)
+                    ON CONFLICT (day) DO UPDATE SET
+                        cricketdata_hits = GREATEST(api_budget.cricketdata_hits, EXCLUDED.cricketdata_hits)
+                    RETURNING cricketdata_hits
+                    """,
+                    (today, hits),
+                )
+                updated = cur.fetchone()
+                conn.commit()
+                return int(updated[0]) if updated else hits
 
     def get_api_budget(self) -> dict[str, Any]:
         today = _utc_now().date().isoformat()
@@ -417,8 +464,8 @@ class DatabaseClient:
         new_score_ts_by_match: dict[str, datetime] = {}
 
         with self.connection() as conn:
-            for match in matches:
-                if self.is_sqlite:
+            if self.is_sqlite:
+                for match in matches:
                     conn.execute(
                         """
                         INSERT INTO matches (
@@ -459,86 +506,96 @@ class DatabaseClient:
                             1 if match.match_id in scores_by_match_in_batch else 0,
                         ),
                     )
-                else:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            INSERT INTO matches (
-                                match_id, name, team_a, team_b, venue, status,
-                                match_format, target_runs, winner, source_attribution, last_updated
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (match_id) DO UPDATE SET
-                                name = EXCLUDED.name,
-                                team_a = EXCLUDED.team_a,
-                                team_b = EXCLUDED.team_b,
-                                venue = CASE WHEN EXCLUDED.venue <> 'TBA' THEN EXCLUDED.venue ELSE matches.venue END,
-                                status = EXCLUDED.status,
-                                match_format = EXCLUDED.match_format,
-                                target_runs = COALESCE(EXCLUDED.target_runs, matches.target_runs),
-                                winner = COALESCE(EXCLUDED.winner, matches.winner),
-                                source_attribution = COALESCE(EXCLUDED.source_attribution, matches.source_attribution),
-                                last_updated = CASE
-                                    WHEN %s AND matches.status = 'live' AND EXCLUDED.status = 'live'
-                                        THEN matches.last_updated
-                                    ELSE GREATEST(matches.last_updated, EXCLUDED.last_updated)
-                                END
-                            """,
-                            (
-                                match.match_id,
-                                match.name,
-                                match.team_a,
-                                match.team_b,
-                                match.venue,
-                                match.status,
-                                match.match_format,
-                                match.target_runs,
-                                match.winner,
-                                match.source_attribution,
-                                match.last_updated,
-                                match.match_id in scores_by_match_in_batch,
-                            ),
+            elif matches:
+                # Single multi-row upsert minimizes round-trips to remote Supabase PostgreSQL.
+                deduped_matches = list({m.match_id: m for m in matches}.values())
+                placeholders = ", ".join(
+                    ["(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"] * len(deduped_matches)
+                )
+                params: list[Any] = []
+                for match in deduped_matches:
+                    params.extend(
+                        [
+                            match.match_id,
+                            match.name,
+                            match.team_a,
+                            match.team_b,
+                            match.venue,
+                            match.status,
+                            match.match_format,
+                            match.target_runs,
+                            match.winner,
+                            match.source_attribution,
+                            match.last_updated,
+                            match.match_id in scores_by_match_in_batch,
+                        ]
+                    )
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        WITH incoming(
+                            match_id, name, team_a, team_b, venue, status,
+                            match_format, target_runs, winner, source_attribution, last_updated, has_scores
+                        ) AS (VALUES {placeholders})
+                        INSERT INTO matches (
+                            match_id, name, team_a, team_b, venue, status,
+                            match_format, target_runs, winner, source_attribution, last_updated
                         )
+                        SELECT
+                            match_id, name, team_a, team_b, venue, status,
+                            match_format, target_runs::INTEGER, winner, source_attribution, last_updated::TIMESTAMPTZ
+                        FROM incoming
+                        ON CONFLICT (match_id) DO UPDATE SET
+                            name = EXCLUDED.name,
+                            team_a = EXCLUDED.team_a,
+                            team_b = EXCLUDED.team_b,
+                            venue = CASE WHEN EXCLUDED.venue <> 'TBA' THEN EXCLUDED.venue ELSE matches.venue END,
+                            status = EXCLUDED.status,
+                            match_format = EXCLUDED.match_format,
+                            target_runs = COALESCE(EXCLUDED.target_runs, matches.target_runs),
+                            winner = COALESCE(EXCLUDED.winner, matches.winner),
+                            source_attribution = COALESCE(EXCLUDED.source_attribution, matches.source_attribution),
+                            last_updated = CASE
+                                WHEN (SELECT i.has_scores::BOOLEAN FROM incoming i WHERE i.match_id = EXCLUDED.match_id)
+                                     AND matches.status = 'live' AND EXCLUDED.status = 'live'
+                                    THEN matches.last_updated
+                                ELSE GREATEST(matches.last_updated, EXCLUDED.last_updated)
+                            END
+                        """,
+                        params,
+                    )
 
-            for sc in score_updates:
-                prev_wickets = self._get_prev_max_wickets(conn, sc.match_id, sc.innings, sc.legal_balls)
-                is_wicket = sc.wicket_flag or (prev_wickets is not None and sc.wickets > prev_wickets)
+            if score_updates:
+                ordered_scores = sorted(
+                    score_updates, key=lambda s: (s.match_id, s.innings, s.legal_balls)
+                )
+                existing_history = self._get_existing_wickets_map(
+                    conn, sorted(scores_by_match_in_batch)
+                )
+                prepared_rows: list[tuple[CleanScoreRecord, bool]] = []
+                in_batch_history: dict[tuple[str, int], list[tuple[int, int]]] = {}
+                for sc in ordered_scores:
+                    key = (sc.match_id, sc.innings)
+                    prior = [
+                        w
+                        for b, w in existing_history.get(key, []) + in_batch_history.get(key, [])
+                        if b < sc.legal_balls
+                    ]
+                    prev_wickets = max(prior) if prior else None
+                    is_wicket = sc.wicket_flag or (prev_wickets is not None and sc.wickets > prev_wickets)
+                    prepared_rows.append((sc, is_wicket))
+                    in_batch_history.setdefault(key, []).append((sc.legal_balls, sc.wickets))
 
                 if self.is_sqlite:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO score_updates (
-                            match_id, innings, batting, legal_balls, runs, wickets,
-                            run_rate, required_run_rate, wicket_flag, observed_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(match_id, innings, legal_balls) DO NOTHING
-                        """,
-                        (
-                            sc.match_id,
-                            sc.innings,
-                            sc.batting,
-                            sc.legal_balls,
-                            sc.runs,
-                            sc.wickets,
-                            sc.run_rate,
-                            sc.required_run_rate,
-                            1 if is_wicket else 0,
-                            _iso(sc.observed_at),
-                        ),
-                    )
-                    was_inserted = cur.rowcount == 1
-                else:
-                    with conn.cursor() as cur:
-                        cur.execute(
+                    for sc, is_wicket in prepared_rows:
+                        cur = conn.execute(
                             """
                             INSERT INTO score_updates (
                                 match_id, innings, batting, legal_balls, runs, wickets,
                                 run_rate, required_run_rate, wicket_flag, observed_at
                             )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (match_id, innings, legal_balls) DO NOTHING
-                            RETURNING id
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(match_id, innings, legal_balls) DO NOTHING
                             """,
                             (
                                 sc.match_id,
@@ -549,44 +606,118 @@ class DatabaseClient:
                                 sc.wickets,
                                 sc.run_rate,
                                 sc.required_run_rate,
-                                is_wicket,
-                                sc.observed_at,
+                                1 if is_wicket else 0,
+                                _iso(sc.observed_at),
                             ),
                         )
-                        was_inserted = cur.fetchone() is not None
-
-                if was_inserted:
-                    inserted_count += 1
-                    prev_ts = new_score_ts_by_match.get(sc.match_id)
-                    if prev_ts is None or sc.observed_at > prev_ts:
-                        new_score_ts_by_match[sc.match_id] = sc.observed_at
-                    if is_wicket:
-                        wicket_events.append(
-                            {
-                                "match_id": sc.match_id,
-                                "innings": sc.innings,
-                                "legal_balls": sc.legal_balls,
-                                "overs": legal_balls_to_overs(sc.legal_balls),
-                                "runs": sc.runs,
-                                "wickets": sc.wickets,
-                                "observed_at": _iso(sc.observed_at),
-                            }
-                        )
+                        if cur.rowcount == 1:
+                            inserted_count += 1
+                            prev_ts = new_score_ts_by_match.get(sc.match_id)
+                            if prev_ts is None or sc.observed_at > prev_ts:
+                                new_score_ts_by_match[sc.match_id] = sc.observed_at
+                            if is_wicket:
+                                wicket_events.append(
+                                    {
+                                        "match_id": sc.match_id,
+                                        "innings": sc.innings,
+                                        "legal_balls": sc.legal_balls,
+                                        "overs": legal_balls_to_overs(sc.legal_balls),
+                                        "runs": sc.runs,
+                                        "wickets": sc.wickets,
+                                        "observed_at": _iso(sc.observed_at),
+                                    }
+                                )
+                        else:
+                            deduplicated_count += 1
                 else:
-                    deduplicated_count += 1
+                    row_map: dict[tuple[str, int, int], tuple[CleanScoreRecord, bool]] = {}
+                    unique_prepared: list[tuple[CleanScoreRecord, bool]] = []
+                    for sc, is_wicket in prepared_rows:
+                        ukey = (sc.match_id, sc.innings, sc.legal_balls)
+                        if ukey in row_map:
+                            deduplicated_count += 1
+                            continue
+                        row_map[ukey] = (sc, is_wicket)
+                        unique_prepared.append((sc, is_wicket))
 
-            # Only advance last_updated on live score-bearing matches when a NEW score row landed.
-            for m_id, fresh_ts in new_score_ts_by_match.items():
-                if self.is_sqlite:
-                    conn.execute(
-                        "UPDATE matches SET last_updated = ? WHERE match_id = ? AND ? > last_updated",
-                        (_iso(fresh_ts), m_id, _iso(fresh_ts)),
+                    s_placeholders = ", ".join(
+                        ["(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"] * len(unique_prepared)
                     )
-                else:
+                    s_params: list[Any] = []
+                    for sc, is_wicket in unique_prepared:
+                        s_params.extend(
+                            [
+                                sc.match_id,
+                                sc.innings,
+                                sc.batting,
+                                sc.legal_balls,
+                                sc.runs,
+                                sc.wickets,
+                                sc.run_rate,
+                                sc.required_run_rate,
+                                is_wicket,
+                                sc.observed_at,
+                            ]
+                        )
                     with conn.cursor() as cur:
                         cur.execute(
-                            "UPDATE matches SET last_updated = GREATEST(last_updated, %s) WHERE match_id = %s",
-                            (fresh_ts, m_id),
+                            f"""
+                            INSERT INTO score_updates (
+                                match_id, innings, batting, legal_balls, runs, wickets,
+                                run_rate, required_run_rate, wicket_flag, observed_at
+                            )
+                            VALUES {s_placeholders}
+                            ON CONFLICT (match_id, innings, legal_balls) DO NOTHING
+                            RETURNING match_id, innings, legal_balls
+                            """,
+                            s_params,
+                        )
+                        inserted_keys = {(r[0], int(r[1]), int(r[2])) for r in cur.fetchall()}
+
+                    for sc, is_wicket in unique_prepared:
+                        ukey = (sc.match_id, sc.innings, sc.legal_balls)
+                        if ukey in inserted_keys:
+                            inserted_count += 1
+                            prev_ts = new_score_ts_by_match.get(sc.match_id)
+                            if prev_ts is None or sc.observed_at > prev_ts:
+                                new_score_ts_by_match[sc.match_id] = sc.observed_at
+                            if is_wicket:
+                                wicket_events.append(
+                                    {
+                                        "match_id": sc.match_id,
+                                        "innings": sc.innings,
+                                        "legal_balls": sc.legal_balls,
+                                        "overs": legal_balls_to_overs(sc.legal_balls),
+                                        "runs": sc.runs,
+                                        "wickets": sc.wickets,
+                                        "observed_at": _iso(sc.observed_at),
+                                    }
+                                )
+                        else:
+                            deduplicated_count += 1
+
+            # Only advance last_updated on live score-bearing matches when a NEW score row landed.
+            if new_score_ts_by_match:
+                if self.is_sqlite:
+                    for m_id, fresh_ts in new_score_ts_by_match.items():
+                        conn.execute(
+                            "UPDATE matches SET last_updated = ? WHERE match_id = ? AND ? > last_updated",
+                            (_iso(fresh_ts), m_id, _iso(fresh_ts)),
+                        )
+                else:
+                    u_placeholders = ", ".join(["(%s, %s)"] * len(new_score_ts_by_match))
+                    u_params: list[Any] = []
+                    for m_id, fresh_ts in new_score_ts_by_match.items():
+                        u_params.extend([m_id, fresh_ts])
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"""
+                            UPDATE matches AS m
+                            SET last_updated = GREATEST(m.last_updated, v.fresh_ts::TIMESTAMPTZ)
+                            FROM (VALUES {u_placeholders}) AS v(match_id, fresh_ts)
+                            WHERE m.match_id = v.match_id
+                            """,
+                            u_params,
                         )
 
             if not self.is_sqlite:
@@ -598,29 +729,41 @@ class DatabaseClient:
             "wicket_events": wicket_events,
         }
 
-    def _get_prev_max_wickets(
-        self, conn: Any, match_id: str, innings: int, legal_balls: int
-    ) -> int | None:
+    def _get_existing_wickets_map(
+        self, conn: Any, match_ids: list[str]
+    ) -> dict[tuple[str, int], list[tuple[int, int]]]:
+        """Fetch existing (legal_balls, wickets) per (match_id, innings) in one query."""
+        result: dict[tuple[str, int], list[tuple[int, int]]] = {}
+        if not match_ids:
+            return result
         if self.is_sqlite:
-            row = conn.execute(
-                """
-                SELECT MAX(wickets) AS max_w FROM score_updates
-                WHERE match_id = ? AND innings = ? AND legal_balls < ?
+            placeholders = ", ".join(["?"] * len(match_ids))
+            rows = conn.execute(
+                f"""
+                SELECT match_id, innings, legal_balls, wickets
+                FROM score_updates
+                WHERE match_id IN ({placeholders})
                 """,
-                (match_id, innings, legal_balls),
-            ).fetchone()
-            return int(row["max_w"]) if row and row["max_w"] is not None else None
+                match_ids,
+            ).fetchall()
+            for r in rows:
+                result.setdefault((str(r["match_id"]), int(r["innings"])), []).append(
+                    (int(r["legal_balls"]), int(r["wickets"]))
+                )
+            return result
 
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT MAX(wickets) FROM score_updates
-                WHERE match_id = %s AND innings = %s AND legal_balls < %s
+                SELECT match_id, innings, legal_balls, wickets
+                FROM score_updates
+                WHERE match_id = ANY(%s)
                 """,
-                (match_id, innings, legal_balls),
+                (match_ids,),
             )
-            row = cur.fetchone()
-            return int(row[0]) if row and row[0] is not None else None
+            for r in cur.fetchall():
+                result.setdefault((str(r[0]), int(r[1])), []).append((int(r[2]), int(r[3])))
+        return result
 
     def list_matches_with_latest_scores(self, stale_seconds: int | None = None) -> list[dict[str, Any]]:
         """Fetch all matches enriched with latest score per innings and staleness flags."""
@@ -785,6 +928,171 @@ class DatabaseClient:
                     }
                     for r in cur.fetchall()
                 ]
+
+    def get_snapshot_data(self, stale_seconds: int | None = None, batch_limit: int = 40) -> dict[str, Any]:
+        """Fetch matches, scores, batches, and stats over a single DB connection."""
+        threshold = stale_seconds if stale_seconds is not None else self.settings.stale_match_seconds
+        now = _utc_now()
+        today = now.date().isoformat()
+        limit = self.settings.cricketdata_daily_limit
+
+        with self.connection() as conn:
+            if self.is_sqlite:
+                match_rows = [
+                    dict(r)
+                    for r in conn.execute("SELECT * FROM matches ORDER BY last_updated DESC").fetchall()
+                ]
+                score_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM score_updates ORDER BY innings ASC, legal_balls ASC"
+                    ).fetchall()
+                ]
+                batches = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM batches ORDER BY created_at DESC LIMIT ?", (batch_limit,)
+                    ).fetchall()
+                ]
+                batch_counts = {
+                    r["status"]: int(r["cnt"])
+                    for r in conn.execute(
+                        "SELECT status, COUNT(*) AS cnt FROM batches GROUP BY status"
+                    ).fetchall()
+                }
+                row_b = conn.execute(
+                    "SELECT cricketdata_hits FROM api_budget WHERE day = ?", (today,)
+                ).fetchone()
+                hits = int(row_b["cricketdata_hits"]) if row_b else 0
+            else:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT match_id, name, team_a, team_b, venue, status,
+                               match_format, target_runs, winner, source_attribution, last_updated
+                        FROM matches
+                        ORDER BY last_updated DESC
+                        """
+                    )
+                    match_rows = [
+                        {
+                            "match_id": r[0],
+                            "name": r[1],
+                            "team_a": r[2],
+                            "team_b": r[3],
+                            "venue": r[4],
+                            "status": r[5],
+                            "match_format": r[6],
+                            "target_runs": r[7],
+                            "winner": r[8],
+                            "source_attribution": r[9],
+                            "last_updated": _iso(r[10]) if isinstance(r[10], datetime) else str(r[10]),
+                        }
+                        for r in cur.fetchall()
+                    ]
+                    cur.execute(
+                        """
+                        SELECT id, match_id, innings, batting, legal_balls, runs, wickets,
+                               run_rate, required_run_rate, wicket_flag, observed_at
+                        FROM score_updates
+                        ORDER BY innings ASC, legal_balls ASC
+                        """
+                    )
+                    score_rows = [
+                        {
+                            "id": int(r[0]),
+                            "match_id": r[1],
+                            "innings": int(r[2]),
+                            "batting": r[3],
+                            "legal_balls": int(r[4]),
+                            "runs": int(r[5]),
+                            "wickets": int(r[6]),
+                            "run_rate": float(r[7]),
+                            "required_run_rate": float(r[8]) if r[8] is not None else None,
+                            "wicket_flag": bool(r[9]),
+                            "observed_at": _iso(r[10]) if isinstance(r[10], datetime) else str(r[10]),
+                        }
+                        for r in cur.fetchall()
+                    ]
+                    cur.execute(
+                        """
+                        SELECT batch_id, source, file_path, status, retries, error_message,
+                               records_total, records_inserted, records_rejected, created_at, updated_at
+                        FROM batches ORDER BY created_at DESC LIMIT %s
+                        """,
+                        (batch_limit,),
+                    )
+                    batches = [self._pg_batch_row(r) for r in cur.fetchall()]
+                    cur.execute("SELECT status, COUNT(*) FROM batches GROUP BY status")
+                    batch_counts = {r[0]: int(r[1]) for r in cur.fetchall()}
+                    cur.execute(
+                        "SELECT cricketdata_hits FROM api_budget WHERE day = %s", (today,)
+                    )
+                    row_b = cur.fetchone()
+                    hits = int(row_b[0]) if row_b else 0
+
+        scores_by_match: dict[str, list[dict[str, Any]]] = {}
+        for row in score_rows:
+            row["overs"] = legal_balls_to_overs(int(row["legal_balls"]))
+            row["wicket_flag"] = bool(row["wicket_flag"])
+            scores_by_match.setdefault(row["match_id"], []).append(row)
+
+        enriched: list[dict[str, Any]] = []
+        for match in match_rows:
+            m_scores = scores_by_match.get(match["match_id"], [])
+            for s in m_scores:
+                if not s.get("batting"):
+                    s["batting"] = (
+                        match["team_b"]
+                        if (int(s["innings"]) == 1 and match.get("target_runs"))
+                        else match["team_a"]
+                    )
+            latest_by_innings: dict[int, dict[str, Any]] = {}
+            for s in m_scores:
+                latest_by_innings[int(s["innings"])] = s
+            innings_list = [latest_by_innings[k] for k in sorted(latest_by_innings)]
+            current_score = innings_list[-1] if innings_list else None
+
+            last_dt = datetime.fromisoformat(match["last_updated"].replace("Z", "+00:00"))
+            age_seconds = max(0, int((now - last_dt).total_seconds()))
+            is_stalled = match["status"] == "stalled" or (
+                match["status"] == "live" and age_seconds > threshold
+            )
+
+            max_overs = FORMAT_MAX_OVERS.get(
+                str(match.get("match_format", "T20")).upper(), 20
+            )
+            enriched.append(
+                {
+                    **match,
+                    "max_overs": max_overs,
+                    "target": match.get("target_runs"),
+                    "is_stalled": is_stalled,
+                    "seconds_since_update": age_seconds,
+                    "innings_scores": innings_list,
+                    "current_score": current_score,
+                    "score_updates": m_scores,
+                    "history": m_scores[-24:],
+                }
+            )
+
+        api_budget = {
+            "day": today,
+            "cricketdata_hits": hits,
+            "daily_limit": limit,
+            "remaining": max(limit - hits, 0),
+            "exhausted": hits >= limit,
+        }
+        return {
+            "matches": enriched,
+            "batches": batches,
+            "stats": {
+                "batch_counts": batch_counts,
+                "total_score_rows": len(score_rows),
+                "total_matches": len(match_rows),
+                "api_budget": api_budget,
+            },
+        }
 
     def get_pipeline_stats(self) -> dict[str, Any]:
         with self.connection() as conn:

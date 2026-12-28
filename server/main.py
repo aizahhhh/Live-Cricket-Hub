@@ -21,10 +21,10 @@ from typing import Any
 import httpx
 import pika
 import redis.asyncio as aioredis
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
-from prometheus_client import CONTENT_TYPE_LATEST, Gauge, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
 from ingestor.run_once import _stage_raw_bytes, run_ingest_cycle, stage_demo_sequence
 from server.local_runtime import LocalPipelineRuntime
@@ -37,14 +37,27 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+logging.getLogger("pika").setLevel(logging.WARNING)
 logger = logging.getLogger("cricket_hub.api")
 
+API_REQUESTS = Counter(
+    "cricket_hub_api_requests_total",
+    "Total HTTP requests handled by FastAPI",
+    ["method", "endpoint", "status"],
+)
+API_REQUEST_LATENCY = Histogram(
+    "cricket_hub_api_request_duration_seconds",
+    "HTTP request latency in seconds",
+    ["method", "endpoint"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+)
 API_BUDGET_USED = Gauge(
     "cricket_hub_api_budget_used", "Daily CricketData API calls consumed"
 )
 MATCHES_LIVE = Gauge("cricket_hub_matches_live", "Number of active live matches")
 MATCHES_STALLED = Gauge(
-    "cricket_hub_matches_stalled", "Number of live matches currently flagged as stalled"
+    "cricket_hub_matches_stalled",
+    "Number of matches flagged as stalled (status=stalled or stale live)",
 )
 WS_CONNECTIONS = Gauge(
     "cricket_hub_ws_connections", "Active browser WebSocket connections"
@@ -158,6 +171,8 @@ def _process_batch_inline(item: dict[str, Any]) -> dict[str, Any]:
 
 
 _rmq_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+_snapshot_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+_snapshot_dirty: asyncio.Event | None = None
 
 
 def _query_rabbitmq_metrics() -> dict[str, Any]:
@@ -282,9 +297,10 @@ def _invalidate_rmq_cache() -> None:
 
 def build_full_snapshot() -> dict[str, Any]:
     _ensure_ready_sync()
-    matches = db.list_matches_with_latest_scores()
-    batches = db.list_batches(limit=40)
-    stats = db.get_pipeline_stats()
+    bundle = db.get_snapshot_data(batch_limit=40)
+    matches = bundle["matches"]
+    batches = bundle["batches"]
+    stats = bundle["stats"]
     pipeline = _query_rabbitmq_metrics()
     results = [
         {
@@ -314,11 +330,42 @@ def build_full_snapshot() -> dict[str, Any]:
         "attribution": "Powered by CricketData API, SportScore API (public feed), and historical CSV archive",
     }
     _refresh_prometheus_gauges(snapshot)
+    _snapshot_cache["ts"] = time.monotonic()
+    _snapshot_cache["data"] = snapshot
     return snapshot
 
 
+async def _metrics_refresher_loop() -> None:
+    """Keep Prometheus gauges fresh in the background so /metrics stays fast."""
+    global _snapshot_dirty
+    while True:
+        try:
+            await asyncio.to_thread(build_full_snapshot)
+            if _snapshot_dirty is not None:
+                try:
+                    await asyncio.wait_for(_snapshot_dirty.wait(), timeout=15.0)
+                    _snapshot_dirty.clear()
+                    await asyncio.sleep(0.35)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(15.0)
+            if _snapshot_cache.get("data") is not None and ws_manager.active:
+                await ws_manager.broadcast(
+                    {
+                        "type": "snapshot",
+                        **_snapshot_cache["data"],
+                    }
+                )
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Background snapshot/metrics refresh error: %s", exc)
+            await asyncio.sleep(5.0)
+
+
 async def _redis_listener_loop() -> None:
-    """Subscribe to Redis pub/sub and push live updates over WebSockets."""
+    """Subscribe to Redis pub/sub and push live updates over WebSockets without blocking."""
     while True:
         client = None
         pubsub = None
@@ -337,8 +384,16 @@ async def _redis_listener_loop() -> None:
                 recent_events.insert(0, event)
                 del recent_events[40:]
                 _invalidate_rmq_cache()
-                snapshot = await asyncio.to_thread(build_full_snapshot)
-                await ws_manager.broadcast({"type": "event", "event": event, "snapshot": snapshot})
+                cached_snap = _snapshot_cache.get("data")
+                if cached_snap is not None:
+                    enriched_snap = {**cached_snap, "recent_events": recent_events[:20]}
+                    await ws_manager.broadcast(
+                        {"type": "event", "event": event, "snapshot": enriched_snap}
+                    )
+                else:
+                    await ws_manager.broadcast({"type": "event", "event": event})
+                if _snapshot_dirty is not None:
+                    _snapshot_dirty.set()
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -399,9 +454,10 @@ async def _stalled_monitor_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global local_runtime, _schema_ready
+    global local_runtime, _schema_ready, _snapshot_dirty
     db.ensure_schema()
     _schema_ready = True
+    _snapshot_dirty = asyncio.Event()
 
     if settings.runtime_mode == "serverless":
         await asyncio.to_thread(_ensure_ready_sync)
@@ -427,6 +483,7 @@ async def lifespan(_app: FastAPI):
     else:
         bg_tasks.append(asyncio.create_task(_redis_listener_loop()))
 
+    bg_tasks.append(asyncio.create_task(_metrics_refresher_loop()))
     bg_tasks.append(asyncio.create_task(_stalled_monitor_loop()))
     try:
         yield
@@ -446,12 +503,43 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+def _parse_cors_origins() -> list[str]:
+    raw = os.getenv("CORS_ORIGINS", "").strip()
+    if not raw or raw == "*":
+        return ["*"]
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=_parse_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def record_http_metrics(request: Request, call_next):
+    started = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        route = request.scope.get("route")
+        endpoint = getattr(route, "path", None) or "unmatched"
+        duration = time.perf_counter() - started
+        API_REQUESTS.labels(
+            method=request.method,
+            endpoint=endpoint,
+            status=str(status_code),
+        ).inc()
+        API_REQUEST_LATENCY.labels(
+            method=request.method,
+            endpoint=endpoint,
+        ).observe(duration)
 
 
 @app.get("/health")
@@ -482,7 +570,9 @@ async def get_runtime_config() -> dict[str, Any]:
 
 @app.get("/metrics")
 async def prometheus_metrics() -> PlainTextResponse:
-    await asyncio.to_thread(build_full_snapshot)
+    if settings.runtime_mode == "serverless" or _snapshot_cache.get("data") is None:
+        await asyncio.to_thread(build_full_snapshot)
+    WS_CONNECTIONS.set(len(ws_manager.active))
     return PlainTextResponse(
         content=generate_latest().decode("utf-8"),
         media_type=CONTENT_TYPE_LATEST,

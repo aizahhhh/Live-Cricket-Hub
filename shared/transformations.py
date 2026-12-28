@@ -220,6 +220,8 @@ def normalize_match_status(raw_status: str | None, winner: str | None = None) ->
     text = (raw_status or "").strip().lower()
     if not text:
         return "live"
+    if any(token in text for token in ("super over in progress", "in progress")):
+        return "live"
     if any(token in text for token in ("won by", "completed", "finished", "match over", "result", "tied", "draw", "no result", "abandoned")):
         return "completed"
     if any(token in text for token in ("stalled", "halt", "delayed", "rain", "inspection", "interrupted", "suspended", "stumps")):
@@ -326,13 +328,24 @@ def _infer_batting_team(
 
 
 def _detect_format(raw_match: dict[str, Any]) -> str:
-    fmt = str(raw_match.get("matchType") or raw_match.get("match_format") or "T20").strip().upper()
+    fmt = str(raw_match.get("matchType") or raw_match.get("match_format") or "").strip().upper()
     if fmt in FORMAT_MAX_OVERS:
         return fmt
     if "ODI" in fmt:
         return "ODI"
     if "TEST" in fmt:
         return "TEST"
+    if "T10" in fmt:
+        return "T10"
+    if "T20" in fmt:
+        return "T20"
+    name = str(raw_match.get("name") or "").lower()
+    if re.search(r"\btest\b|four-day|4-day", name):
+        return "TEST"
+    if re.search(r"\bodi\b|one-day", name):
+        return "ODI"
+    if re.search(r"\bt10\b", name):
+        return "T10"
     return "T20"
 
 
@@ -437,7 +450,12 @@ def _transform_cricketdata(
 
         score_list = item.get("score") or []
         target_runs = int(item["targetRuns"]) if item.get("targetRuns") is not None else None
-        if target_runs is None and isinstance(score_list, list) and len(score_list) >= 2:
+        if (
+            target_runs is None
+            and match_format != "TEST"
+            and isinstance(score_list, list)
+            and len(score_list) >= 2
+        ):
             first_innings_runs = score_list[0].get("r")
             if first_innings_runs is not None:
                 target_runs = int(first_innings_runs) + 1

@@ -29,11 +29,12 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+logging.getLogger("pika").setLevel(logging.WARNING)
 logger = logging.getLogger("cricket_hub.worker")
 
 WORKER_ID = os.getenv("HOSTNAME", socket.gethostname())
 
-WORKER_UP = Gauge("cricket_hub_worker_up", "Whether this transformation worker is healthy and running")
+WORKER_UP: Gauge | None = None
 BATCHES_PROCESSED = Counter(
     "cricket_hub_batches_processed_total",
     "Total batches processed by workers",
@@ -147,10 +148,16 @@ def process_batch_payload(
 
 def run_worker() -> None:
     """Run blocking RabbitMQ consumer loop with ack-after-write and 3-strike DLQ."""
+    global WORKER_UP
     settings = get_settings()
     db = DatabaseClient(settings)
     db.ensure_schema()
 
+    if WORKER_UP is None:
+        WORKER_UP = Gauge(
+            "cricket_hub_worker_up",
+            "Whether this transformation worker is healthy and running",
+        )
     start_http_server(settings.worker_metrics_port)
     WORKER_UP.set(1)
     logger.info(
@@ -164,7 +171,8 @@ def run_worker() -> None:
     def _handle_sig(_signum: int, _frame: Any) -> None:
         nonlocal shutting_down
         shutting_down = True
-        WORKER_UP.set(0)
+        if WORKER_UP is not None:
+            WORKER_UP.set(0)
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)

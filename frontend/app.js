@@ -256,6 +256,10 @@
       || `<tr><td colspan="4" class="empty">${results.length ? "No results match that search. Try a team or city." : "No past results received yet."}</td></tr>`;
   }
 
+  function isLocalHost(host) {
+    return ["localhost", "127.0.0.1", "::1"].includes(host) || host.endsWith(".local");
+  }
+
   function renderObsLinks() {
     if (runtimeInfo?.runtime_mode === "serverless" && !apiBase) {
       $("obsLinks").innerHTML = [
@@ -267,10 +271,19 @@
       return;
     }
     const host = apiBase ? new URL(apiBase).hostname : (location.hostname || "localhost");
+    if (!isLocalHost(host)) {
+      $("obsLinks").innerHTML = [
+        ["Grafana Health Dashboard", "Internal only (not exposed publicly)"],
+        ["Prometheus Targets & Alerts", "Internal only (not exposed publicly)"],
+        ["RabbitMQ Management", "Internal only (not exposed publicly)"],
+      ].map(([title, sub]) => `<div class="obs-link"><b>${esc(title)}</b><small>${esc(sub)}</small></div>`).join("")
+        + `<a class="obs-link" href="${esc(apiUrl("/metrics"))}" target="_blank" rel="noopener"><b>FastAPI Metrics</b><small>Prometheus exposition</small></a>`;
+      return;
+    }
     const links = [
-      ["Grafana Health Dashboard", `http://${host}:3000`, "admin / cricket-hub-admin"],
+      ["Grafana Health Dashboard", `http://${host}:3000`, "Login configured via GRAFANA_ADMIN_USER"],
       ["Prometheus Targets & Alerts", `http://${host}:9090/targets`, "15s scrape interval"],
-      ["RabbitMQ Management", `http://${host}:15672`, "guest / guest · batches.raw & dlq"],
+      ["RabbitMQ Management", `http://${host}:15672`, "Local broker UI · batches.raw & dlq"],
       ["FastAPI Metrics", apiUrl("/metrics"), "Prometheus exposition"],
     ];
     $("obsLinks").innerHTML = links.map(([title, href, sub]) =>
@@ -300,6 +313,12 @@
 
     $("kpiDlq").textContent = String(p.dlq_depth ?? 0);
     $("kpiDlq").dataset.state = (p.dlq_depth || 0) > 0 ? "warn" : "ok";
+    const dlqSub = $("kpiDlqSub");
+    if (dlqSub) {
+      dlqSub.textContent = isServerless
+        ? "dead-lettered batches (DB)"
+        : "batches.dlq (3× failed)";
+    }
 
     $("kpiRows").textContent = String(s.total_score_rows ?? 0);
     $("kpiMatches").textContent = `${s.total_matches ?? 0} matches tracked`;
@@ -447,13 +466,18 @@
   let retry = 1000;
   function connect(wsUrl) {
     const ws = new WebSocket(wsUrl);
+    let pingTimer = null;
     ws.onopen = () => {
       retry = 1000;
       if (runtimeInfo?.runtime_mode === "local") setConn("demo", "Local fallback · Simulated WS");
       else setConn("live", "Connected · WS");
+      pingTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) ws.send("ping");
+      }, 25000);
     };
     ws.onmessage = e => { try { handle(JSON.parse(e.data)); } catch (err) { console.error("Bad message", err); } };
     ws.onclose = () => {
+      if (pingTimer) clearInterval(pingTimer);
       setConn("down", `Disconnected. Retrying in ${retry / 1000}s`);
       setTimeout(() => connect(wsUrl), retry);
       retry = Math.min(retry * 2, 30000);

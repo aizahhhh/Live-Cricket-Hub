@@ -31,6 +31,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+logging.getLogger("pika").setLevel(logging.WARNING)
 logger = logging.getLogger("cricket_hub.ingestor")
 
 
@@ -101,6 +102,10 @@ def collect_cricketdata(
             )
             resp.raise_for_status()
             payload = resp.json()
+            if isinstance(payload, dict) and isinstance(payload.get("info"), dict):
+                provider_hits = payload["info"].get("hitsToday")
+                if isinstance(provider_hits, int) and provider_hits > hits:
+                    hits = db.sync_api_budget(provider_hits)
             if isinstance(payload, dict) and payload.get("status") == "failure":
                 raise RuntimeError(f"CricketData returned failure: {payload.get('reason', 'unknown')}")
             staged.append(

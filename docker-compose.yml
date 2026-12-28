@@ -3,9 +3,9 @@ services:
     image: rabbitmq:3.13-management-alpine
     container_name: cricket-rabbitmq
     ports:
-      - "5672:5672"
-      - "15672:15672"
-      - "15692:15692"
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+      - "127.0.0.1:15692:15692"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
       - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
@@ -21,7 +21,7 @@ services:
     image: redis:7-alpine
     container_name: cricket-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -48,6 +48,11 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib; assert any(p.read_text().strip()=='cron' for p in pathlib.Path('/proc').glob('[0-9]*/comm'))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
   worker:
@@ -71,6 +76,11 @@ services:
         condition: service_healthy
     deploy:
       replicas: 4
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9101/metrics')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     restart: always
 
   api:
@@ -89,7 +99,7 @@ services:
       API_PORT: "8000"
       PROMETHEUS_URL: http://prometheus:9090
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./data/staging:/data/staging
       - ./data/inbox:/data/inbox
@@ -109,7 +119,7 @@ services:
     image: prom/prometheus:v2.55.1
     container_name: cricket-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
@@ -119,18 +129,20 @@ services:
       - "--storage.tsdb.path=/prometheus"
       - "--web.enable-lifecycle"
     depends_on:
-      - api
-      - rabbitmq
+      api:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     restart: unless-stopped
 
   grafana:
     image: grafana/grafana:11.3.1
     container_name: cricket-grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: cricket-hub-admin
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-cricket-hub-admin}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_UNIFIED_ALERTING_ENABLED: "true"
     volumes:

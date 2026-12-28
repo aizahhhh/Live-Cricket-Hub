@@ -4,7 +4,7 @@ Plain HTML, CSS and JavaScript. No build step. Includes two tabs: **Live Scoreca
 
 ## Run
     python -m http.server 5500
-Open http://localhost:5500. With `wsUrl: "auto"` (the default in `config.js`), the page uses the backend if it answers and falls back to a demo with made-up data if it does not.
+Open http://localhost:5500. With `wsUrl: "auto"` (the default in `config.js`), the page uses the backend if it answers (or the remote URL configured via `BACKEND_API_URL` / `config.js`) and falls back to a clearly labelled serverless polling mode or offline demo if unavailable. On non-local hosts, internal Grafana/Prometheus/RabbitMQ links and credentials are hidden automatically. Open WebSockets send a `"ping"` heartbeat every 25s.
 
 ## Connect to FastAPI
 Set `wsUrl: "ws://localhost:8000/ws/scores"` in `config.js`.

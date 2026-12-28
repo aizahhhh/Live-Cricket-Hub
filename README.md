@@ -67,7 +67,7 @@ Scroll down on the main page to see:
 ### 3. Pipeline & Workers Tab (Behind-the-Scenes Control Panel)
 
 Click the **Pipeline & Workers** tab to watch the engine working live:
-- **5 summary cards:** how many workers are online (`4/4`), updates waiting in line (`0`), broken updates in the review tray (`0`), total clean score rows saved (`70`), and today's free API usage meter (`11/100`).
+- **5 summary cards:** how many workers are online (`4/4`), updates waiting in line (`0`), broken updates in the review tray (`0`), total clean score rows saved, and today's free API usage meter (out of `100`).
 - **Demo buttons:** trigger a fresh data fetch, send a burst of 8 updates at once, test the 3-retry error tray with a fake broken update, or pause/scale workers.
 - **Worker Replicas:** shows each running worker container's live network address and green `up` status.
 - **Quick Links:** one-click shortcuts to Grafana, Prometheus, RabbitMQ, and raw metrics.
@@ -86,10 +86,12 @@ Every raw file collected by the system is logged here with its exact arrival tim
 
 ### 5. Grafana Health Dashboard (Control Room)
 
-Grafana turns raw system numbers into a live health screen that updates every 5 seconds:
-- Top row: **Workers Up** (`4`), **Queue Depth** (`0`), **Batches Per Minute** (`1.3`), **Dead-Letter Count** (`0`), and **CricketData API Budget** (`11` out of `100`).
-- Middle row: live graphs showing queue spikes, dead-letter test spikes, worker throughput, and skipped duplicates over time.
-- Bottom row: live alert rules (**`DeadLetterGrowing`**, **`QueueBacklog`**, **`WorkerDown`**), all green (`Normal`) when the system is healthy.
+Grafana provisions a **15-panel** live health dashboard (`Cricket Live Hub — Pipeline & Worker Health`, refreshing every 10s):
+- **Top KPI row:** **Workers Up** (`4`), **Queue Depth** (`batches.raw`), **Dead-Letter Queue** (`batches.dlq`), **Batches/min (5m avg)**, **Active WebSocket Clients**, and **CricketData API Budget** (`0–100` gauge).
+- **Queue & worker status:** `batches.raw` ready, unacked (`rabbitmq_queue_messages_unacked`), `batches.dlq` depth, active consumers, and per-replica processed batch counts filtered to live worker instances.
+- **Throughput, failures & latency:** completed/retrying/dead-lettered batches per min, rows inserted/deduplicated/rejected, plus worker batch processing latency (avg, cumulative avg, and p95).
+- **API performance & broker activity:** FastAPI request rate (`2xx/3xx`, `4xx`, `5xx`), HTTP request latency (avg and p95), RabbitMQ received/acked/redelivered/DLQ-rejected rates, and total batches/matches by status.
+- **Alerts panel:** live alert rules (**`DeadLetterGrowing`**, **`QueueBacklog`**, **`WorkerDown`**), all green (`Normal`) when the system is healthy.
 
 ![Grafana health dashboard showing workers up, queue depth, batches per minute, DLQ count, API budget gauge, charts, and alert statuses](docs/screenshots/05-grafana-dashboard.png)
 
@@ -97,7 +99,7 @@ Grafana turns raw system numbers into a live health screen that updates every 5 
 
 ### 6. Prometheus Monitoring (All 6 Health Checks `UP`)
 
-Prometheus automatically checks in on the web server (`cricket-api`), all 4 worker helpers (`cricket-workers`), and the message queue (`rabbitmq`) every 15 seconds. Every green **`UP`** badge confirms that component is alive and reporting metrics.
+Prometheus automatically checks in on the web server (`cricket-api:8000`), all 4 worker helpers (`cricket-workers:9101` via DNS service discovery), and the message queue (`rabbitmq:15692`) every 15 seconds. Every green **`UP`** badge confirms that component is alive and reporting metrics. FastAPI exposes HTTP request counters/histograms using bounded route templates (`/api/matches/{match_id}/history`) and refreshes DB/broker gauges in the background so `/metrics` never blocks scrapes.
 
 ![Prometheus targets page showing cricket-api, all 4 cricket-workers, and rabbitmq all UP](docs/screenshots/06-prometheus-targets.png)
 
@@ -132,13 +134,13 @@ flowchart LR
 ```
 
 **Step by step in simple words:**
-1. **Collect (`ingestor`):** Every 5 minutes, our automatic collector checks both cricket APIs and the `data/inbox/` folder for CSV files. It never edits the data it gets.
+1. **Collect (`ingestor`):** Every 5 minutes, our automatic collector checks both cricket APIs and the `data/inbox/` folder for CSV files. It never edits the data it gets, and syncs `api_budget` with CricketData's reported `info.hitsToday` so daily quota is never exceeded.
 2. **Save a backup (`data/staging/`):** The exact original response is saved as a raw file and listed in the `batches` table so we always have proof of what arrived and can replay it anytime.
-3. **Stand in line (`rabbitmq`):** One ticket per raw file is placed in `batches.raw`.
-4. **Clean & save (`worker × 4`):** Four identical workers pick tickets off the line, clean the data, reject bad numbers, save clean rows into Supabase PostgreSQL, and **only check off the ticket AFTER the database confirms it is saved**.
-5. **Handle trouble (`batches.dlq`):** If a file is broken or unreadable, the worker retries up to **3 times** and then moves it into `batches.dlq` so it never blocks healthy matches.
-6. **Ring the bell (`redis` → `api` → browser):** After saving, the worker sends a quick notice through Redis. FastAPI forwards it over a live WebSocket connection straight to every open browser tab.
-7. **Watch the health (`prometheus` + `grafana`):** Every 15 seconds, Prometheus gathers health stats from all 4 workers, the API, and RabbitMQ, and Grafana draws charts and checks alerts.
+3. **Stand in line (`rabbitmq`):** Exchange `cricket.events` (direct, durable) routes one persistent message per batch into `batches.raw` (`prefetch_count=1`).
+4. **Clean & save (`worker × 4`):** Four identical workers pick tickets off the line, clean the data, reject bad numbers, batch-upsert clean rows into Supabase PostgreSQL (minimizing network round trips over a health-checked connection pool with TCP keepalives), and **only check off (*ack*) the ticket AFTER the database confirms it is saved**.
+5. **Handle trouble (`batches.dlq`):** If a file is broken or unreadable, the worker republishes with `x-retry-count` up to **`MAX_BATCH_RETRIES=3`**, then calls `basic_nack(requeue=False)` so RabbitMQ routes it through `dlx.batches` into `batches.dlq` without blocking healthy matches.
+6. **Ring the bell (`redis` → `api` → browser):** After saving, the worker publishes an event to Redis channel `cricket:score_updates`. FastAPI's non-blocking Redis listener forwards each event immediately over WebSocket (`/ws/scores`) while coalescing background snapshot refreshes across burst updates.
+7. **Watch the health (`prometheus` + `grafana`):** Every 15 seconds, Prometheus gathers health stats from all 4 workers, the API, and RabbitMQ, and Grafana draws the 15-panel dashboard and checks 3 alert rules.
 
 **Tech Stack:** Python 3.11 · FastAPI + WebSockets (`uvicorn`) · RabbitMQ 3.13 (AMQP + DLX/DLQ + Prometheus plugin) · Redis 7 (Pub/Sub) · Supabase PostgreSQL (`psycopg` 3) · Prometheus v2.55.1 · Grafana 11.3.1 · Docker Compose · Plain HTML/CSS/JS frontend · Optional Vercel serverless fallback gateway.
 
@@ -175,7 +177,8 @@ Raw internet data is messy — sometimes team names are abbreviated, timestamps 
 4. **Calculate helpful cricket stats:**
    - **Run rate:** runs scored per over.
    - **Required run rate:** runs per over needed to win during a 2nd-innings chase (shows `0.00` once target is reached).
-   - **Match status:** neatly grouped into `live`, `stalled`, `innings_break`, `upcoming`, or `completed`.
+   - **Match status:** neatly grouped into `live` (including `"super over in progress"`), `stalled`, `innings_break`, `upcoming`, or `completed`.
+   - **Format detection:** uses `matchType` / `match_format` with match-name fallback (e.g., `"2nd Test"` / `"Four-Day"` → `TEST`), and avoids auto-computing limited-overs `target_runs` for Test matches.
    - **Wicket flag:** marks the exact ball when a wicket falls so the alert feed and chart highlight it.
 
 ---
@@ -219,8 +222,10 @@ Open PowerShell in the project folder and run:
 
 ```powershell
 cd "<project-folder>"
-docker compose up -d
+docker compose up -d --build
 ```
+
+All container ports bind to **`127.0.0.1`** by default so RabbitMQ, Redis, Prometheus, and Grafana are never exposed publicly on your local network.
 
 To scale worker replicas for the parallelism demo:
 
@@ -228,28 +233,71 @@ To scale worker replicas for the parallelism demo:
 docker compose up -d --scale worker=1   # or worker=3 / worker=4
 ```
 
-*(Add `--build --force-recreate` if you changed code or moved the project folder — stale bind mounts from an old path cause `Exited (127)` on RabbitMQ/Prometheus.)*
+*(Wait about **20–30 seconds**; `prometheus` waits for `api` and `rabbitmq` healthchecks automatically.)*
 
-Wait about **20–30 seconds**, then check status:
+Check status:
 
 ```powershell
 docker compose ps
 ```
 
-When `cricket-rabbitmq`, `cricket-redis`, and `cricket-api` show `(healthy)` and `worker-1` through `worker-4` show `Up`, open these 4 links in your browser:
+When `cricket-rabbitmq`, `cricket-redis`, `cricket-api`, `cricket-ingestor`, and `worker-1` through `worker-4` show `(healthy)` and `cricket-prometheus` / `cricket-grafana` show `Up`, open these 4 links in your browser:
 
 | What It Opens | Link | Login |
 |---|---|---|
 | **Live Scorecard + Pipeline & Workers Tab** | http://localhost:8000 | None needed |
-| **Grafana Health Dashboard & Alerts** | http://localhost:3000 *(Dashboards → Cricket Live Hub)* | `admin` / `cricket-hub-admin` |
+| **Grafana Health Dashboard & Alerts** | http://localhost:3000 *(Dashboards → Cricket Live Hub)* | `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` (defaults: `admin` / `cricket-hub-admin`) |
 | **Prometheus Health Targets & Alerts** | http://localhost:9090/targets | None needed |
 | **RabbitMQ Queues (`batches.raw` & `batches.dlq`)** | http://localhost:15672 | `guest` / `guest` |
 
-To **stop** everything cleanly when done:
+To **stop** everything cleanly when done (without deleting volumes or staged data):
 
 ```powershell
 docker compose down
 ```
+
+### Environment Variables (`.env.example`)
+
+| Variable | Default / Required | Purpose |
+|---|---|---|
+| `DATABASE_URL` | **Required** for `distributed` | Supabase PostgreSQL URI (`?sslmode=require`; port `6543` for Vercel, `5432`/`6543` for Docker) |
+| `CRICKETDATA_API_KEY` | Optional | Free key for CricketData.org live scores |
+| `CRICKETDATA_DAILY_LIMIT` | `100` | Daily hit cap enforced in `api_budget` (synced with provider `info.hitsToday`) |
+| `SPORTSCORE_API_URL` | Public widget URL | No-key SportScore live match listings feed |
+| `ENABLE_LIVE_EXTERNAL_APIS` | `false` | Set `true` to poll real external APIs; `false` replays recorded inbox samples (`0` API hits) |
+| `RABBITMQ_URL` | `amqp://guest:guest@rabbitmq:5672/%2F` | Internal Docker AMQP broker URI |
+| `RABBITMQ_EXCHANGE` / `RABBITMQ_QUEUE` | `cricket.events` / `batches.raw` | Durable direct exchange and primary work queue |
+| `RABBITMQ_DLX` / `RABBITMQ_DLQ` | `dlx.batches` / `batches.dlq` | Dead-letter exchange and queue |
+| `MAX_BATCH_RETRIES` | `3` | Failed attempts before routing a batch to `batches.dlq` |
+| `REDIS_URL` / `REDIS_CHANNEL` | `redis://redis:6379/0` / `cricket:score_updates` | Redis Pub/Sub connection and channel |
+| `STAGING_DIR` / `INBOX_DIR` | `data/staging` / `data/inbox` | Raw staging and CSV/recorded inbox paths (Docker mounts `/data/...`) |
+| `RUNTIME_MODE` | `distributed` | `distributed` (Docker), `local` (sandbox fallback), or `serverless` (Vercel) |
+| `BACKEND_API_URL` | Empty | Optional public HTTPS URL of a distributed FastAPI backend for Vercel frontend |
+| `CORS_ORIGINS` | `*` (when empty) | Optional comma-separated allowed origins for FastAPI CORS |
+| `PROMETHEUS_URL` | `http://prometheus:9090` | Internal Prometheus URL queried for live worker instance status |
+| `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` | `admin` / `cricket-hub-admin` | Local Grafana login credentials (override in production) |
+| `STALE_MATCH_SECONDS` | `300` | Threshold before a live match without new score rows is flagged stalled |
+| `WORKER_METRICS_PORT` / `API_PORT` | `9101` / `8000` | Worker Prometheus port and FastAPI server port |
+
+### API Endpoints
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /health` | Service health, `runtime_mode`, `database_backend`, active WebSocket count |
+| `GET /api/config` | Runtime capabilities (`supports_websocket`, `uses_rabbitmq`, `uses_redis`, `backend_url`) |
+| `GET /metrics` | Prometheus exposition (API HTTP metrics, gauges; background-refreshed in distributed mode) |
+| `GET /api/snapshot` | Full state bundle: matches, results, latest 40 batches, API budget, stats, pipeline status |
+| `GET /api/matches` | All matches enriched with latest score per innings and staleness flags |
+| `GET /api/matches/{match_id}/history` | Ordered score history for one match |
+| `GET /api/batches` | Latest 60 batch ingestion records |
+| `GET /api/budget` | Daily CricketData hit count, limit, and remaining quota |
+| `POST /api/demo/ingest` | Run one collect-stage-publish cycle |
+| `POST /api/demo/next-ball` | Stage next recorded `demo_sequence` batch (0 external API hits) |
+| `POST /api/demo/burst?count=8` | Queue `count` (1–16) recorded demo batches to test scaling |
+| `POST /api/demo/replay/{batch_id}` | Requeue an existing staged batch to demonstrate idempotency |
+| `POST /api/demo/poison` | Inject a failing batch that retries 3× and routes to `batches.dlq` |
+| `POST /api/demo/workers/scale?count=4` | Scale simulated workers in `local` mode (or print Docker Compose scale command) |
+| `WS /ws/scores` | Initial snapshot, live Redis-backed event broadcasts, and `ping`/`pong`/`refresh` messages |
 
 ---
 
@@ -327,22 +375,21 @@ docker exec cricket-rabbitmq rabbitmqctl purge_queue batches.dlq
 python -m pytest -v
 ```
 
-All **14 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap, live/stall timestamps, CricketData error fallback, PostgreSQL requirement in distributed mode, live/recorded/historical source labels, manual ack + 3-attempt retry + DLQ routing, WebSocket streaming, and serverless fallback metadata).
+All **18 automated tests** pass (covering overs conversion, team name cleanup, invalid data rejection, multi-team `"Inning 1"` parsing, duplicate blocking, API 100/day cap + provider `hitsToday` sync, super-over live status + Test format detection, intrabatch sequential wicket detection, live/stall timestamps, CricketData error fallback, PostgreSQL requirement in distributed mode, live/recorded/historical source labels, manual ack + 3-attempt retry + DLQ routing, FastAPI HTTP metrics & bounded route templates, Grafana dashboard JSON & RabbitMQ metric names, WebSocket streaming, and serverless fallback metadata).
 
 ### Verified Live Results (Docker Compose + Supabase PostgreSQL)
 
 | Check | Verified Result |
 |---|---|
-| Automated tests (`python -m pytest -v`) | **14 passed**, 1 Starlette/AnyIO deprecation warning |
-| Stack health (`docker compose ps`) | All **10** containers up (`api`, `rabbitmq`, `redis` healthy; `worker × 4`, `ingestor`, `prometheus`, `grafana` running) |
-| Scheduled ingestion (`ingestor`) | Cron runs every 5 min automatically (confirmed staging `cricketdata` + `sportscore` batches) |
-| Parallelism / Scaling (`viva_demo.py scaling`) | 8-batch burst: **45.90s** (`worker=1`) vs **20.03s** (`worker=4`) |
-| Idempotency (`viva_demo.py idempotency`) | 2 replays left `score_updates` unchanged (**96 → 96 rows**) |
-| Decoupling (`stop`/`start worker`) | `workers_up=0` queued **4** messages in `batches.raw`; restarting drained to **0** (`4` consumers) |
-| Fault tolerance (crash + DLQ) | PID 1 `SIGTERM` restarted `livecrickethub-worker-4` (`restarts=1`, `4` consumers back); poison batch retried **3×** → `batches.dlq` (`1` msg, purged back to `0`) |
-| WebSocket + Redis Pub/Sub | `ws://localhost:8000/ws/scores` connected (`distributed`, `supabase_postgres`) and received **4** live events from **4** distinct worker containers |
-| Observability (Prometheus & Grafana) | All **6** targets `up`; `DeadLetterGrowing` moved `inactive → pending` on DLQ message and back to `inactive` after purge; Grafana `11.3.1` dashboard HTTP `200` |
-| Vercel deployment | `https://live-cricket-hub-five.vercel.app/` — verified in standalone serverless fallback mode (`is_fallback: true`, `uses_rabbitmq: false`, `uses_redis: false`, `staging_persistent: false`, `supabase_postgres`) |
+| Automated tests (`python -m pytest -v`) | **18 passed**, 1 Starlette/AnyIO deprecation warning |
+| Stack health (`docker compose ps`) | All **10** containers up (`api`, `ingestor`, `rabbitmq`, `redis`, `worker × 4` healthy; `prometheus`, `grafana` running; host ports bound to `127.0.0.1`) |
+| Scheduled ingestion (`ingestor`) | Cron runs every 5 min automatically; `api_budget` synced with CricketData `info.hitsToday` (`88/100`) |
+| Worker DB write optimization | Batched multi-row upserts cut CricketData batch duration from **~24.5s** to **~3–5s** (`ConnectionPool` with `check_connection` + TCP keepalives prevents `SSL SYSCALL` EOF drops) |
+| Live WebSocket + Redis Pub/Sub burst | `ws://localhost:8000/ws/scores` connected (`distributed`, `supabase_postgres`) and received **8/8** burst events across all **4** distinct worker containers within **0.12s** after queuing |
+| Idempotency | 2 replays of a burst batch left `score_updates` unchanged (**316 → 316 rows**) |
+| Fault tolerance (DLQ + alert) | Poison batch retried **3×** → `batches.dlq` (`1` msg), DB `status=dead_letter, retries=3`, WS `batch_dead_letter` event received, Prometheus `DeadLetterGrowing` transitioned to `pending` (`1`), then purged cleanly |
+| Observability (Prometheus & Grafana) | All **6/6** Prometheus targets `up`; Grafana `11.3.1` dashboard v2 (`15` panels, **35/35** PromQL queries returning live non-empty data); `cricket_hub_worker_up` no longer leaked on `api:8000/metrics` |
+| Vercel deployment | `https://live-cricket-hub-five.vercel.app/` — verified HTTP `200` in standalone serverless fallback mode (`is_fallback: true`, `uses_rabbitmq: false`, `uses_redis: false`, `staging_persistent: false`, `supabase_postgres`) |
 
 ---
 
@@ -373,7 +420,7 @@ As divided equally in Section 2 of the proposal:
 | **`prometheus/`** | Tells Prometheus which services to watch every 15s and defines alert rules (`prometheus.yml`, `alerts.yml`). |
 | **`grafana/`** | Pre-built Grafana dashboard, data source link, and alert rules — loads automatically on startup. |
 | **`scripts/`** | Handy helper scripts: `setup_supabase.py` (DB test) and `viva_demo.py` (runnable viva demos). |
-| **`tests/`** | 14 automated tests checking that everything works correctly (`test_pipeline.py`). |
+| **`tests/`** | 18 automated tests checking that everything works correctly (`test_pipeline.py`). |
 | **`api/` & `vercel.json`** | Entry point and routing for the Vercel frontend and serverless fallback gateway. |
 | **`docs/screenshots/`** | Screenshots used in this README. |
 | **`docker-compose.yml`** | Master recipe that starts all 10 containers together with one command. |
@@ -384,6 +431,8 @@ As divided equally in Section 2 of the proposal:
 
 ## Common Questions & Troubleshooting
 
+- **Why did older CricketData batches show `SSL SYSCALL error: EOF detected`?**  
+  Supabase's pooler closes idle SSL sockets. We added `ConnectionPool.check_connection`, TCP keepalives, and batched multi-row upserts in `shared/db.py` (cutting batch write time from ~24.5s to ~3–5s) so connections are checked before use and never held open unnecessarily.
 - **Why do some matches say "Stalled"?**  
   If a live match hasn't received a new score update for over 5 minutes (e.g., rain delay, floodlight check, or recorded demo matches whose timestamps are older), our app flags it as **Stalled** so viewers aren't misled by frozen scores.
 - **Why does SportScore not show runs/overs for live matches?**  
